@@ -239,7 +239,8 @@ public:
                 return;
             }
 
-            static_api_ptr_t<playlist_manager> pm;
+            // create_playlist_ex 只在 playlist_manager_v4 及以上，基类里没有
+            auto pm = playlist_manager_v4::get();
             t_size target = pfc::infinite_size;
 
             if (cfg_newlist.get() != 0) {
