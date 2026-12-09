@@ -43,7 +43,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.5",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.6",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -59,7 +59,6 @@ static constexpr GUID guid_cfg_count = {0x3e7d0f84, 0x9c15, 0x4a2b, {0x95, 0x3a,
 static constexpr GUID guid_cfg_level = {0xc60b2e57, 0x4a83, 0x4d19, {0x8f, 0x2d, 0x51, 0xa7, 0x33, 0xc8, 0x96, 0x0b}};
 static constexpr GUID guid_cfg_newlist = {0x18f5a3c9, 0x2d70, 0x4e64, {0xb7, 0x91, 0x0a, 0x4c, 0x62, 0xd5, 0x38, 0xfe}};
 static constexpr GUID guid_cfg_track_db = {0x6a1d47e2, 0x0b93, 0x4c58, {0x9e, 0x72, 0x3a, 0xd6, 0x15, 0x8f, 0xc0, 0x47}};
-static constexpr GUID guid_cfg_lyrics = {0xb7e3f019, 0x2c58, 0x4d6a, {0x8f, 0x13, 0x5b, 0x90, 0x2e, 0xc4, 0x71, 0xa6}};
 
 static cfg_string cfg_cookie(guid_cfg_cookie, "");
 static cfg_string cfg_playlist(guid_cfg_playlist, "");
@@ -68,7 +67,6 @@ static cfg_string cfg_seed_song(guid_cfg_seed_song, "");
 static cfg_int cfg_count(guid_cfg_count, 30);
 static cfg_int cfg_level(guid_cfg_level, 2);           // 0 standard 1 higher 2 exhigh 3 lossless
 static cfg_int cfg_newlist(guid_cfg_newlist, 0);       // 0 追加到当前列表 1 新建列表
-static cfg_int cfg_lyrics(guid_cfg_lyrics, 1);         // 1 添加时顺便下载歌词
 
 // ---------------------------------------------------------------- 小工具
 static std::string utf16_to_utf8(const wchar_t* w, int len) {
@@ -312,6 +310,49 @@ private:
     file_info_impl m_info;
 };
 
+// 写标签。条目不是本地文件，写不进「文件」，但可以写进我们自己的歌曲库 ——
+// 对用户来说语义是等价的（属性页改标题、歌词组件存歌词都能落下来）。
+//
+// 之前这里是直接 throw exception_tagging_unsupported()，out 保持空指针。
+// 结果 ESLyric 之类探测「能不能写标签」时拿到空实例，foobar2000 里就出现了
+// 空指针虚调用崩溃（failure_00000005.txt，foobar2000+18F810）。所以改成正常返回。
+class netease_info_writer : public input_info_writer {
+public:
+    explicit netease_info_writer(const TrackRec& r) : m_rec(r) { fill_info(r, m_info); }
+
+    t_uint32 get_subsong_count() override { return 1; }
+    t_uint32 get_subsong(t_uint32) override { return 0; }
+
+    void get_info(t_uint32, file_info& out, abort_callback& abort) override {
+        abort.check();
+        out.copy(m_info);
+    }
+
+    t_filestats get_file_stats(abort_callback&) override { return foobar2000_io::filestats_invalid; }
+
+    void set_info(t_uint32, const file_info& info, abort_callback&) override { m_info.copy(info); }
+
+    void commit(abort_callback&) override {
+        // 只回写我们存得下的字段；字段不存在就保持原值，别把信息清空
+        overwrite("title", m_rec.title);
+        overwrite("artist", m_rec.artist);
+        overwrite("album", m_rec.album);
+        overwrite("LYRICS", m_rec.lyrics);
+        db_put(m_rec);
+        db_save();
+        console::printf("foo_netease: 已更新《%s》的标签（存进歌曲库）", m_rec.title.c_str());
+    }
+
+private:
+    TrackRec m_rec;
+    file_info_impl m_info;
+
+    void overwrite(const char* name, std::string& field) {
+        const char* v = m_info.meta_get(name, 0);
+        if (v) field = v;
+    }
+};
+
 // 网易云的直链几小时就过期，隔天再播必然失效。这里拿 cookie 现取一条新的，
 // 顺便把新地址写回歌曲库（只写内存，落盘留给下次「添加每日推荐」时一起做，
 // 避免在解码线程里改配置）。
@@ -443,9 +484,12 @@ public:
         out = new service_impl_t<netease_info_reader>(r);
     }
 
-    void open_for_info_write(service_ptr_t<input_info_writer>&, service_ptr_t<file>, const char*,
-                             abort_callback&) override {
-        throw exception_tagging_unsupported();   // 远程流改不了标签，也说得通
+    void open_for_info_write(service_ptr_t<input_info_writer>& out, service_ptr_t<file>, const char* path,
+                             abort_callback& abort) override {
+        abort.check();
+        TrackRec r;
+        if (!lookup(path, r)) throw exception_io_not_found();
+        out = new service_impl_t<netease_info_writer>(r);
     }
 
     void get_extended_data(service_ptr_t<file>, const playable_location&, const GUID&,
@@ -648,21 +692,6 @@ public:
                 m_songs.push_back(s);
             }
 
-            // 歌词：一首一个请求，30 首大概十几秒。拿不到就当没有，不影响整批。
-            if (cfg_lyrics.get() != 0 && !m_songs.empty()) {
-                m_lyrics.clear();
-                for (size_t i = 0; i < m_songs.size(); ++i) {
-                    abort.check();
-                    status.set_item("下载歌词…");
-                    status.set_progress(60 + static_cast<t_size>(i * 38 / m_songs.size()), 100);
-                    std::string lrc, e4;
-                    if (ncm::fetch_lyric(m_cookie, m_songs[i].id, lrc, &e4) && !lrc.empty()) {
-                        if (lrc.size() > 16000) lrc.resize(16000);   // 个别歌词会带多版本，砍一下
-                        m_lyrics[m_songs[i].id] = lrc;
-                    }
-                }
-            }
-
             status.set_progress(100, 100);
         } catch (const exception_aborted&) {
             throw;
@@ -678,7 +707,6 @@ public:
             return;
         }
         try {
-            abort_callback_dummy aborter;
             metadb_handle_list handles;
             std::vector<TrackRec> recs;
 
@@ -700,8 +728,6 @@ public:
                 r.duration = s.duration_sec;
                 r.bitrate = it->second.bitrate;
                 r.codec = it->second.type;
-                auto ly = m_lyrics.find(s.id);
-                if (ly != m_lyrics.end()) r.lyrics = ly->second;
                 db_put(r);
 
                 metadb_handle_ptr h = mdb->handle_create(make_track_path(s.id).c_str(), 0);
@@ -720,23 +746,41 @@ public:
             // 属性页里有标题 / 艺术家 / 专辑 / 时长 / 码率
             apply_metadata(handles, recs);
 
-            // create_playlist_ex 只在 playlist_manager_v4 及以上，基类里没有
-            auto pm = playlist_manager_v4::get();
+            // 建列表这一步刻意不用 playlist_manager_v4::create_playlist_ex()。
+            // 它有一个 stream_reader* sideInfo 参数（播放列表附加信息，比如自动列表规则），
+            // 我们传的是 nullptr；fb2k 2.25 在某些状态下会直接拿这个空指针去读
+            // 反序列化数据 —— 空指针虚调用，崩在 foobar2000.exe 里：
+            //   failure_00000005.txt  C0000005  @ foobar2000+18F810
+            //   mov rax,[rdx]  RDX=0，随后 call [rax+8]
+            // 而且它是在我们 setConfigString（db_save）之后 140ms 崩的，
+            // 正好是 on_done 里「灌完元信息 → 建列表」那一步。
+            // 所以改成老办法：create_playlist（只有名字，没有 sideInfo）再单独插条目，
+            // 效果完全一样，路径上没有任何空指针参数。顺便也就不再依赖 v4 接口。
+            auto pm = playlist_manager::get();
             t_size target = pfc::infinite_size;
 
-            if (cfg_newlist.get() != 0) {
+            const bool want_new = cfg_newlist.get() != 0;
+            t_size active = want_new ? pfc::infinite_size : pm->get_active_playlist();
+
+            if (active == pfc::infinite_size) {
                 pfc::string8 name = "网易云 ";
                 name += (m_mode == mode_daily) ? "每日推荐" : "心动模式";
-                target = pm->create_playlist_ex(name.get_ptr(), ~0, pfc::infinite_size, handles, nullptr, aborter);
-            } else {
-                t_size active = pm->get_active_playlist();
-                if (active == pfc::infinite_size) {
-                    target = pm->create_playlist_ex("网易云", ~0, pfc::infinite_size, handles, nullptr, aborter);
-                } else {
-                    pm->playlist_insert_items(active, pm->playlist_get_item_count(active), handles,
+                target = pm->create_playlist(name.get_ptr(), ~0, pfc::infinite_size);
+                if (target != pfc::infinite_size) {
+                    pm->playlist_insert_items(target, pm->playlist_get_item_count(target), handles,
                                               pfc::bit_array_false());
-                    target = active;
+                } else {
+                    // 建不出来（上下文不对）就退回到「追加到当前列表」
+                    target = pm->get_active_playlist();
+                    if (target != pfc::infinite_size) {
+                        pm->playlist_insert_items(target, pm->playlist_get_item_count(target), handles,
+                                                  pfc::bit_array_false());
+                    }
                 }
+            } else {
+                pm->playlist_insert_items(active, pm->playlist_get_item_count(active), handles,
+                                          pfc::bit_array_false());
+                target = active;
             }
 
             if (target != pfc::infinite_size) pm->set_active_playlist(target);
@@ -757,7 +801,6 @@ private:
     pfc::string8 m_artist;
     std::vector<ncm::Song> m_songs;                     // 拿到直链的歌，按播放顺序
     std::map<std::string, ncm::SongUrl> m_urls;         // 歌曲 id -> 直链 + 码率/格式
-    std::map<std::string, std::string> m_lyrics;        // 歌曲 id -> LRC 文本
     size_t m_total = 0;
     size_t m_ok = 0;
 };
@@ -944,7 +987,6 @@ public:
         cfg_count = static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE));
         if (cfg_count.get() <= 0) cfg_count = 30;
         cfg_newlist = (IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) ? 1 : 0;
-        cfg_lyrics = (IsDlgButtonChecked(m_hwnd, IDC_CHECK_LYRICS) == BST_CHECKED) ? 1 : 0;
         m_callback->on_state_changed();
     }
 
@@ -956,7 +998,6 @@ public:
         combo_set(IDC_COMBO_SEED, 0);
         combo_set(IDC_COMBO_LEVEL, 2);
         CheckDlgButton(m_hwnd, IDC_CHECK_NEW, BST_UNCHECKED);
-        CheckDlgButton(m_hwnd, IDC_CHECK_LYRICS, BST_UNCHECKED);
         m_callback->on_state_changed();
     }
 
@@ -1018,7 +1059,6 @@ private:
         SetDlgItemText(m_hwnd, IDC_STATIC_COUNT, L"每日推荐数量");
         SetDlgItemText(m_hwnd, IDC_STATIC_LEVEL, L"音质");
         SetDlgItemText(m_hwnd, IDC_CHECK_NEW, L"新建播放列表（不勾选则追加到当前列表）");
-        SetDlgItemText(m_hwnd, IDC_CHECK_LYRICS, L"添加时顺便下载歌词（存进 LYRICS 标签）");
 
         set_text(IDC_EDIT_COOKIE, cfg_cookie.get().c_str());
         set_text(IDC_EDIT_PLAYLIST, cfg_playlist.get().c_str());
@@ -1037,7 +1077,6 @@ private:
         combo_set(IDC_COMBO_LEVEL, static_cast<int>(cfg_level.get()));
 
         CheckDlgButton(m_hwnd, IDC_CHECK_NEW, cfg_newlist.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(m_hwnd, IDC_CHECK_LYRICS, cfg_lyrics.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
 
         // 模板尺寸和面板不一致时先按客户区排一次（之后由 WM_SIZE 接管）
         RECT rc;
@@ -1089,7 +1128,6 @@ private:
         place(IDC_COMBO_LEVEL, 75, 129, 110, 100);
 
         place(IDC_CHECK_NEW, M, 152, fullW, 10);
-        place(IDC_CHECK_LYRICS, M, 166, fullW, 10);
     }
 
     void on_command(int id, int code) {
@@ -1105,7 +1143,6 @@ private:
                 if (code == CBN_SELCHANGE) m_callback->on_state_changed();
                 break;
             case IDC_CHECK_NEW:
-            case IDC_CHECK_LYRICS:
                 if (code == BN_CLICKED) m_callback->on_state_changed();
                 break;
             default:
@@ -1146,7 +1183,6 @@ private:
         if (combo_sel(IDC_COMBO_LEVEL) != cfg_level.get()) return true;
         if (static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE)) != cfg_count.get()) return true;
         if ((IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) != (cfg_newlist.get() != 0)) return true;
-        if ((IsDlgButtonChecked(m_hwnd, IDC_CHECK_LYRICS) == BST_CHECKED) != (cfg_lyrics.get() != 0)) return true;
         return false;
     }
 };

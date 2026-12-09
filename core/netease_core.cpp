@@ -124,6 +124,12 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+// songId / playlistId 是直接拼进 JSON 数字位的，必须确认是纯数字，
+// 否则（比如把整条歌单 URL 粘进来）会拼出非法 JSON，请求白白发出去
+static bool all_digits(const std::string& s) {
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
 std::string id_of(const nj::Value& v, const char* key) {
     const nj::Value* x = v.find(key);
     if (!x) return std::string();
@@ -443,6 +449,11 @@ bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_
                         const std::string& playlist_id, std::vector<Song>& out, std::string* err) {
     if (seed_song_id.empty() || playlist_id.empty()) {
         if (err) *err = "心动模式缺少种子歌曲 ID 或歌单 ID";
+        return false;
+    }
+    if (!all_digits(seed_song_id) || !all_digits(playlist_id)) {
+        if (err) *err = "种子 ID / 歌单 ID 必须是纯数字。\n\n"
+                        "歌单 ID 是地址栏 playlist?id= 后面那串数字，别把整条网址粘进来。";
         return false;
     }
     std::string body = "{\"songId\":" + seed_song_id + ",\"playlistId\":" + playlist_id +
