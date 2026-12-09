@@ -24,3 +24,9 @@ cookie.txt
 # foobar2000 SDK（体积大，CI 里现下；本地自行解压到外面）
 foobar2000_SDK/
 SDK-*.7z
+
+.gitignore
+
+# WorkBuddy 本地工作目录（记忆/会话数据，不入库）
+.workbuddy/
+.workbuddy-ai/
