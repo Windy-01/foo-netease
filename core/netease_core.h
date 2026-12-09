@@ -16,8 +16,16 @@ struct Song {
     std::string title;
     std::string artist;
     std::string album;
+    std::string cover;        // 封面图地址（网易云 CDN，可能为空）
     int duration_sec = 0;     // 秒
     int fee = 0;              // 0 免费 / 1 VIP / 4 付费专辑 / 8 低音质免费
+};
+
+// 一条直链的附加信息，用来填 fb2k 的「详细信息」
+struct SongUrl {
+    std::string url;
+    int bitrate = 0;          // bps，0 表示未知
+    std::string type;         // mp3 / flac ...（取自接口或扩展名）
 };
 
 // ---- 底层 ----
@@ -55,6 +63,13 @@ bool search_song_id(const std::string& cookie, const std::string& title,
 // 取播放直链；返回 id -> url（拿不到的不会出现在结果里）
 bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
                 const std::string& level, std::map<std::string, std::string>& out, std::string* err);
+
+// 同上，但顺带带回码率和格式，用于填元信息
+bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
+                const std::string& level, std::map<std::string, SongUrl>& out, std::string* err);
+
+// 二进制安全的 GET（取封面图用）。失败返回 false 并写 err
+bool http_get(const std::string& url, std::string& out, std::string* err);
 
 // 生成 m3u8 内容（只有拿到直链的才会写进去）
 std::string build_m3u8(const std::vector<Song>& songs,

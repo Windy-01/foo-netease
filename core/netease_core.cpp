@@ -152,7 +152,11 @@ Song parse_song(const nj::Value& v) {
     }
     const nj::Value* album = v.find("al");
     if (!album) album = v.find("album");
-    if (album) s.album = album->get_str("name");
+    if (album) {
+        s.album = album->get_str("name");
+        s.cover = album->get_str("picUrl");
+        if (s.cover.empty()) s.cover = album->get_str("pic_url");
+    }
 
     int64_t dur = v.get_int("dt", 0);
     if (dur == 0) dur = v.get_int("duration", 0);
@@ -292,6 +296,94 @@ std::string http_post(const std::string& url, const std::string& form_body,
     return result;
 }
 
+bool http_get(const std::string& url, std::string& out, std::string* err) {
+    out.clear();
+    auto set_err = [&](const char* msg) {
+        if (err && err->empty()) *err = msg;
+    };
+
+    std::wstring wurl = widen(url);
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {0};
+    wchar_t path[2048] = {0};
+    wchar_t extra[1024] = {0};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2047;
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = 1023;
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        set_err("URL 解析失败");
+        return false;
+    }
+
+    HINTERNET session = WinHttpOpen(L"foo_netease/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        set_err("WinHttpOpen 失败");
+        return false;
+    }
+    WinHttpSetTimeouts(session, 15000, 15000, 20000, 30000);
+
+    HINTERNET connect = WinHttpConnect(session, host, uc.nPort, 0);
+    if (!connect) {
+        WinHttpCloseHandle(session);
+        set_err("连接失败");
+        return false;
+    }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    std::wstring target = std::wstring(path) + extra;
+    HINTERNET request = WinHttpOpenRequest(connect, L"GET", target.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request) {
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        set_err("创建请求失败");
+        return false;
+    }
+
+    std::string headers = "User-Agent: ";
+    headers += kUA;
+    headers += "\r\nReferer: https://music.163.com/\r\n";
+    std::wstring wheaders = widen(headers);
+
+    bool ok = false;
+    if (!WinHttpSendRequest(request, wheaders.c_str(), static_cast<DWORD>(-1),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        set_err("发送失败（网络不通或超时）");
+    } else if (!WinHttpReceiveResponse(request, nullptr)) {
+        set_err("接收响应失败");
+    } else {
+        DWORD status = 0;
+        DWORD status_len = sizeof(status);
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len,
+                            WINHTTP_NO_HEADER_INDEX);
+        if (status != 0 && status != 200) {
+            set_err("HTTP 状态异常");
+        } else {
+            char buf[16384];
+            for (;;) {
+                DWORD read = 0;
+                if (!WinHttpReadData(request, buf, sizeof(buf), &read)) break;
+                if (read == 0) break;
+                out.append(buf, read);
+            }
+            ok = !out.empty();
+        }
+    }
+
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    if (!ok) out.clear();
+    return ok;
+}
+
 std::string eapi_call(const std::string& path, const std::string& body_json,
                       const std::string& cookie, std::string* err) {
     std::string params = eapi_params(path, body_json);
@@ -405,7 +497,7 @@ bool search_song_id(const std::string& cookie, const std::string& title,
 }
 
 bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
-                const std::string& level, std::map<std::string, std::string>& out, std::string* err) {
+                const std::string& level, std::map<std::string, SongUrl>& out, std::string* err) {
     out.clear();
     if (ids.empty()) return true;
     std::string ids_json = "[";
@@ -435,8 +527,29 @@ bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
     for (const auto& item : data->arr) {
         std::string id = id_of(item, "id");
         std::string url = item.get_str("url");
-        if (!id.empty() && !url.empty()) out[id] = url;
+        if (id.empty() || url.empty()) continue;
+        SongUrl su;
+        su.url = url;
+        su.bitrate = static_cast<int>(item.get_int("br", 0));
+        su.type = item.get_str("type");
+        if (su.type.empty()) su.type = item.get_str("encodeType");
+        if (su.type.empty()) {
+            // 接口没给就按扩展名猜（去掉 ?query 后再找最后一个点）
+            std::string bare = url.substr(0, url.find_first_of("?#"));
+            size_t dot = bare.find_last_of('.');
+            if (dot != std::string::npos && bare.size() - dot <= 6) su.type = bare.substr(dot + 1);
+        }
+        out[id] = su;
     }
+    return true;
+}
+
+bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
+                const std::string& level, std::map<std::string, std::string>& out, std::string* err) {
+    std::map<std::string, SongUrl> tmp;
+    if (!fetch_urls(cookie, ids, level, tmp, err)) return false;
+    out.clear();
+    for (const auto& kv : tmp) out[kv.first] = kv.second.url;
     return true;
 }
 

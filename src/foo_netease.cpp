@@ -24,11 +24,16 @@
 #include <SDK/service_impl.h>
 #include <SDK/abort_callback_impl.h>
 #include <SDK/coreDarkMode.h>   // 暗色模式钩子（SDK 自带，不需要 helpers/libPPUI）
+#include <SDK/file_info_impl.h> // file_info_impl，用来造元信息
+#include <SDK/album_art.h>      // album_art_extractor / album_art_ids
+#include <SDK/album_art_helpers.h>
 
 #include <cstdio>   // swprintf_s
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../core/netease_core.h"
@@ -36,7 +41,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.0",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.1",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -51,6 +56,7 @@ static constexpr GUID guid_cfg_seed_song = {0x51a3b8d6, 0x7f29, 0x4c05, {0xa6, 0
 static constexpr GUID guid_cfg_count = {0x3e7d0f84, 0x9c15, 0x4a2b, {0x95, 0x3a, 0x6d, 0x04, 0xbe, 0x72, 0x1f, 0x63}};
 static constexpr GUID guid_cfg_level = {0xc60b2e57, 0x4a83, 0x4d19, {0x8f, 0x2d, 0x51, 0xa7, 0x33, 0xc8, 0x96, 0x0b}};
 static constexpr GUID guid_cfg_newlist = {0x18f5a3c9, 0x2d70, 0x4e64, {0xb7, 0x91, 0x0a, 0x4c, 0x62, 0xd5, 0x38, 0xfe}};
+static constexpr GUID guid_cfg_cover = {0x6a1d47e2, 0x0b93, 0x4c58, {0x9e, 0x72, 0x3a, 0xd6, 0x15, 0x8f, 0xc0, 0x47}};
 
 static cfg_string cfg_cookie(guid_cfg_cookie, "");
 static cfg_string cfg_playlist(guid_cfg_playlist, "");
@@ -80,38 +86,150 @@ static std::wstring utf8_to_utf16(const char* s) {
     return out;
 }
 
-static std::string make_temp_path() {
-    wchar_t dir[MAX_PATH] = {0};
-    DWORD n = GetTempPathW(MAX_PATH, dir);
-    if (n == 0) return std::string();
-    std::wstring path(dir, n);
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t name[128];
-    // 用 .m3u 而不是 .m3u8：内容是一样的（ASCII 直链 + UTF-8 标题，fb2k 会自动
-    // 判编码），但 .m3u 是所有版本都认的扩展名，免得播放列表加载器把它当媒体文件
-    // 去解码、报「不支持的格式」
-    swprintf_s(name, L"foo_netease_%04u%02u%02u_%02u%02u%02u.m3u", st.wYear, st.wMonth, st.wDay,
-               st.wHour, st.wMinute, st.wSecond);
-    path += name;
-    return utf16_to_utf8(path.c_str(), static_cast<int>(path.size()));
+// ---------------------------------------------------------------- 元信息 / 封面
+// 两张「表」：
+//   g_cover_of    —— 直链 -> 封面图地址，建条目时登记，供 album_art_extractor 认领
+//   g_cover_cache —— 封面图地址 -> 图片字节，避免同一张图反复下载
+// g_cover_of 会存进配置，重启后封面照样能显示；g_cover_cache 只在内存里。
+static std::mutex g_cover_lock;
+static std::map<std::string, std::string> g_cover_of;
+static std::map<std::string, std::string> g_cover_cache;
+static std::once_flag g_cover_db_once;
+
+static cfg_string cfg_cover_db(guid_cfg_cover, "");
+
+// 从配置里恢复「直链 -> 封面」。cfg_var 不能在静态初始化阶段读，所以延迟到第一次用到时。
+static void ensure_cover_db_loaded() {
+    std::call_once(g_cover_db_once, [] {
+        std::string raw = cfg_cover_db.get().c_str();
+        std::lock_guard<std::mutex> guard(g_cover_lock);
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos || tab == 0) continue;
+            g_cover_of[line.substr(0, tab)] = line.substr(tab + 1);
+        }
+    });
 }
 
-// 判断某个路径是不是我们自己生成的临时播放列表（foo_netease_*.m3u / *.m3u8）。
-// 用来识别「加载器没把它当播放列表、而是当成一个媒体文件返回」的情况。
-static bool looks_like_our_playlist(const char* path) {
-    if (!path) return false;
-    if (!strstr(path, "foo_netease_")) return false;
-    size_t n = strlen(path);
-    if (n >= 4 && _stricmp(path + n - 4, ".m3u") == 0) return true;
-    if (n >= 5 && _stricmp(path + n - 5, ".m3u8") == 0) return true;
-    return false;
+static void save_cover_db() {
+    std::string s;
+    {
+        std::lock_guard<std::mutex> guard(g_cover_lock);
+        if (g_cover_of.size() > 800) g_cover_of.clear();   // 简单限个上限，别无限膨胀
+        s.reserve(g_cover_of.size() * 96);
+        for (const auto& kv : g_cover_of) {
+            s += kv.first;
+            s += '\t';
+            s += kv.second;
+            s += '\n';
+        }
+    }
+    cfg_cover_db = s.c_str();
 }
 
-static void write_text_file(const std::string& path, const std::string& text, abort_callback& abort) {
-    file::ptr f;
-    filesystem::g_open_write_new(f, path.c_str(), abort);
-    if (text.size() > 0) f->write(text.data(), text.size(), abort);
+static void register_cover(const std::string& track_url, const std::string& cover_url) {
+    if (track_url.empty() || cover_url.empty()) return;
+    ensure_cover_db_loaded();
+    std::lock_guard<std::mutex> guard(g_cover_lock);
+    g_cover_of[track_url] = cover_url;
+}
+
+// 网易云图床支持 ?param=WxH 缩放，没必要拉原图
+static std::string cover_thumb_url(const std::string& url) {
+    if (url.find("music.126.net") == std::string::npos) return url;
+    return url + (url.find('?') == std::string::npos ? "?param=300y300" : "&param=300y300");
+}
+
+// 给「我们自己加进去的直链」提供封面
+class netease_art_extractor : public album_art_extractor {
+public:
+    bool is_our_path(const char* path, const char*) override {
+        if (!path) return false;
+        ensure_cover_db_loaded();
+        std::lock_guard<std::mutex> guard(g_cover_lock);
+        return g_cover_of.find(path) != g_cover_of.end();
+    }
+
+    album_art_extractor_instance_ptr open(file_ptr, const char* path, abort_callback& abort) override {
+        service_ptr_t<album_art_extractor_instance_simple> inst =
+            new service_impl_t<album_art_extractor_instance_simple>();
+
+        ensure_cover_db_loaded();
+        std::string cover;
+        {
+            std::lock_guard<std::mutex> guard(g_cover_lock);
+            auto it = g_cover_of.find(path ? path : "");
+            // 不认识就返回空实例（等于「没有封面」），不会打断别的提取器
+            if (it == g_cover_of.end()) return inst;
+            cover = it->second;
+        }
+
+        std::string bytes;
+        {
+            std::lock_guard<std::mutex> guard(g_cover_lock);
+            auto it = g_cover_cache.find(cover);
+            if (it != g_cover_cache.end()) bytes = it->second;
+        }
+        if (bytes.empty()) {
+            std::string err;
+            if (!ncm::http_get(cover_thumb_url(cover), bytes, &err) || bytes.empty()) {
+                console::printf("foo_netease: 取封面失败（%s）", err.c_str());
+                return inst;
+            }
+            std::lock_guard<std::mutex> guard(g_cover_lock);
+            g_cover_cache[cover] = bytes;
+        }
+
+        abort.check();
+        inst->set(album_art_ids::cover_front, album_art_data_impl::g_create(bytes.data(), bytes.size()));
+        return inst;
+    }
+};
+
+static service_factory_single_t<netease_art_extractor> g_art_factory;
+
+// 把网易云接口给的元信息灌进 metadb。不落盘、不改文件，只在内存里挂一份「提示」，
+// 播放列表和属性页立刻就能看到，真正播放时 fb2k 会用流里的真实信息覆盖它。
+static void apply_metadata(const metadb_handle_list& handles,
+                           const std::vector<const ncm::Song*>& songs,
+                           const std::map<std::string, ncm::SongUrl>& urls) {
+    if (handles.get_count() == 0) return;
+    metadb_hint_list_v3::ptr hints = metadb_hint_list_v3::create();
+    if (hints.is_empty()) return;
+
+    for (t_size i = 0; i < handles.get_count() && i < songs.size(); ++i) {
+        const ncm::Song& s = *songs[i];
+
+        file_info_impl info;
+
+        // 标题写成「歌手 - 曲名」：播放列表默认显示的就是 %title%，
+        // 这样不用改列设置也能一眼看出是哪首歌。artist / album 仍然单独保留。
+        pfc::string8 title;
+        if (!s.artist.empty()) {
+            title = s.artist.c_str();
+            title += " - ";
+        }
+        title += s.title.c_str();
+        info.meta_set("title", title.get_ptr());
+
+        if (!s.artist.empty()) info.meta_set("artist", s.artist.c_str());
+        if (!s.album.empty()) info.meta_set("album", s.album.c_str());
+        if (!s.id.empty()) info.meta_set("netease_id", s.id.c_str());
+        if (s.duration_sec > 0) info.set_length(static_cast<double>(s.duration_sec));
+
+        auto it = urls.find(s.id);
+        if (it != urls.end()) {
+            if (it->second.bitrate > 0) info.info_set_bitrate(it->second.bitrate / 1000);
+            if (!it->second.type.empty()) info.info_set("codec", it->second.type.c_str());
+        }
+
+        hints->add_hint_forced(handles[i], info, foobar2000_io::filestats_invalid, false);
+    }
+    hints->on_done();
 }
 
 static void grab_now_playing(pfc::string8& title, pfc::string8& artist) {
@@ -214,7 +332,7 @@ public:
             ids.reserve(songs.size());
             for (const auto& s : songs) ids.push_back(s.id);
 
-            std::map<std::string, std::string> urls;
+            std::map<std::string, ncm::SongUrl> urls;
             std::string e3;
             if (!ncm::fetch_urls(m_cookie, ids, ncm::level_name(static_cast<int>(cfg_level.get())), urls, &e3)) {
                 m_error = "取播放地址失败：" + e3;
@@ -227,25 +345,15 @@ public:
                 return;
             }
 
-            // 记下「显示名 + 直链」，万一 m3u 那条路走不通（fb2k 报不支持的格式），
-            // on_done 里可以直接拿直链建播放列表条目
-            m_items.clear();
-            m_items.reserve(songs.size());
+            // 只保留拿到直链的歌，顺序不变；后面按这个顺序建播放列表条目和元信息
+            m_urls = urls;
+            m_songs.clear();
+            m_songs.reserve(songs.size());
             for (const auto& s : songs) {
                 auto it = urls.find(s.id);
-                if (it == urls.end() || it->second.empty()) continue;
-                m_items.emplace_back(s.artist.empty() ? s.title : (s.artist + " - " + s.title),
-                                     it->second);
+                if (it == urls.end() || it->second.url.empty()) continue;
+                m_songs.push_back(s);
             }
-
-            status.set_item("写入播放列表文件…");
-            status.set_progress(80, 100);
-            m_path = make_temp_path();
-            if (m_path.empty()) {
-                m_error = "取临时目录失败";
-                return;
-            }
-            write_text_file(m_path, ncm::build_m3u8(songs, urls), abort);
             status.set_progress(100, 100);
         } catch (const exception_aborted&) {
             throw;
@@ -263,42 +371,30 @@ public:
         try {
             abort_callback_dummy aborter;
             metadb_handle_list handles;
+            std::vector<const ncm::Song*> meta;
 
-            // 首选：让 fb2k 自己解析 m3u —— 这样能保住 #EXTINF 里的「歌手 - 歌名」
-            try {
-                playlist_loader::g_path_to_handles_simple(m_path.c_str(), handles, aborter);
-            } catch (const std::exception& e) {
-                console::printf("foo_netease: 解析播放列表失败（%s），改用直链直接建条目", e.what());
+            // 直接用直链建条目：不做任何格式探测（fb2k 只在真正播放时才认格式），
+            // 也就不会再出现「把 m3u 文件本身当成一个条目塞进播放列表」那种事
+            auto mdb = metadb::get();
+            for (const auto& s : m_songs) {
+                auto it = m_urls.find(s.id);
+                if (it == m_urls.end() || it->second.url.empty()) continue;
+                metadb_handle_ptr h = mdb->handle_create(it->second.url.c_str(), 0);
+                if (!h.is_valid()) continue;
+                handles.add_item(h);
+                meta.push_back(&s);
+                register_cover(it->second.url, s.cover);
             }
-
-            // g_path_to_handles_simple 在「这文件不是播放列表」时不会抛异常，而是退化成
-            // 把文件本身当成一个媒体条目返回 —— 播放列表里就会出现一个打不开的
-            // 「xxx.m3u（不支持的文件格式）」。检测到这种结果就把整批丢掉走兜底。
-            for (t_size i = 0; i < handles.get_count(); ++i) {
-                if (looks_like_our_playlist(handles[i]->get_path())) {
-                    console::printf("foo_netease: 加载器没把 m3u 当播放列表解析，改用直链直接建条目");
-                    handles.remove_all();
-                    break;
-                }
-            }
-
-            // 兜底：直接拿直链建 handle，完全不做格式探测。
-            // 走这条路不会再出现「不支持的格式」——fb2k 只在真正播放时才去认格式。
-            if (handles.get_count() == 0 && !m_items.empty()) {
-                auto mdb = metadb::get();
-                for (const auto& it : m_items) {
-                    metadb_handle_ptr h = mdb->handle_create(it.second.c_str(), 0);
-                    if (h.is_valid()) handles.add_item(h);
-                }
-                console::printf("foo_netease: 兜底建了 %u 个条目（标题暂时显示成文件名），首个直链：%s",
-                                static_cast<unsigned>(handles.get_count()),
-                                m_items[0].second.c_str());
-            }
+            save_cover_db();   // 存下来，下次启动封面还在
 
             if (handles.get_count() == 0) {
                 popup_message::g_show("生成的播放列表是空的（直链可能已失效）", "网易云音乐");
                 return;
             }
+
+            // 把接口给的元信息灌进 metadb：播放列表立刻就能显示「歌手 - 曲名」，
+            // 属性页里有标题 / 艺术家 / 专辑 / 时长 / 码率
+            apply_metadata(handles, meta, m_urls);
 
             // create_playlist_ex 只在 playlist_manager_v4 及以上，基类里没有
             auto pm = playlist_manager_v4::get();
@@ -332,11 +428,11 @@ public:
 private:
     t_mode m_mode;
     std::string m_cookie;
-    std::string m_path;
     std::string m_error;
     pfc::string8 m_title;
     pfc::string8 m_artist;
-    std::vector<std::pair<std::string, std::string>> m_items;  // (显示名, 直链)，按歌曲顺序
+    std::vector<ncm::Song> m_songs;               // 拿到直链的歌，按播放顺序
+    std::map<std::string, ncm::SongUrl> m_urls;   // 歌曲 id -> 直链 + 码率/格式
     size_t m_total = 0;
     size_t m_ok = 0;
 };
