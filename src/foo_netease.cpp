@@ -29,9 +29,11 @@
 #include <SDK/album_art_helpers.h>
 
 #include <cstdio>   // swprintf_s
+#include <cstdlib>  // atoi
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,7 +43,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.1",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.2",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -56,7 +58,7 @@ static constexpr GUID guid_cfg_seed_song = {0x51a3b8d6, 0x7f29, 0x4c05, {0xa6, 0
 static constexpr GUID guid_cfg_count = {0x3e7d0f84, 0x9c15, 0x4a2b, {0x95, 0x3a, 0x6d, 0x04, 0xbe, 0x72, 0x1f, 0x63}};
 static constexpr GUID guid_cfg_level = {0xc60b2e57, 0x4a83, 0x4d19, {0x8f, 0x2d, 0x51, 0xa7, 0x33, 0xc8, 0x96, 0x0b}};
 static constexpr GUID guid_cfg_newlist = {0x18f5a3c9, 0x2d70, 0x4e64, {0xb7, 0x91, 0x0a, 0x4c, 0x62, 0xd5, 0x38, 0xfe}};
-static constexpr GUID guid_cfg_cover = {0x6a1d47e2, 0x0b93, 0x4c58, {0x9e, 0x72, 0x3a, 0xd6, 0x15, 0x8f, 0xc0, 0x47}};
+static constexpr GUID guid_cfg_track_db = {0x6a1d47e2, 0x0b93, 0x4c58, {0x9e, 0x72, 0x3a, 0xd6, 0x15, 0x8f, 0xc0, 0x47}};
 
 static cfg_string cfg_cookie(guid_cfg_cookie, "");
 static cfg_string cfg_playlist(guid_cfg_playlist, "");
@@ -86,56 +88,149 @@ static std::wstring utf8_to_utf16(const char* s) {
     return out;
 }
 
-// ---------------------------------------------------------------- 元信息 / 封面
-// 两张「表」：
-//   g_cover_of    —— 直链 -> 封面图地址，建条目时登记，供 album_art_extractor 认领
-//   g_cover_cache —— 封面图地址 -> 图片字节，避免同一张图反复下载
-// g_cover_of 会存进配置，重启后封面照样能显示；g_cover_cache 只在内存里。
-static std::mutex g_cover_lock;
-static std::map<std::string, std::string> g_cover_of;
-static std::map<std::string, std::string> g_cover_cache;
-static std::once_flag g_cover_db_once;
+// ---------------------------------------------------------------- 歌曲库 / 输入插件 / 封面
+// 关键设计：播放列表条目的路径不是网易云的裸直链，而是我们自己的 netease://song/<id>。
+// 这样 fb2k 取元信息、取封面、解码都必须经过下面注册的 input 插件：
+//   - 元信息由 get_info 返回，永远不会被流里的（通常是空的）标签覆盖；
+//   - 封面由同一个 input 提供，不再依赖 album_art 管线对远程路径的处理；
+//   - 解码时把 netease:// 翻译回真实直链，再交给 fb2k 自带的 http 输入（flag_redirect）。
+static std::mutex g_db_lock;
+static std::once_flag g_db_once;
+static cfg_string cfg_track_db(guid_cfg_track_db, "");
 
-static cfg_string cfg_cover_db(guid_cfg_cover, "");
+struct TrackRec {
+    std::string id, url, title, artist, album, cover, codec;
+    int duration = 0;   // 秒
+    int bitrate = 0;    // bps
+};
 
-// 从配置里恢复「直链 -> 封面」。cfg_var 不能在静态初始化阶段读，所以延迟到第一次用到时。
-static void ensure_cover_db_loaded() {
-    std::call_once(g_cover_db_once, [] {
-        std::string raw = cfg_cover_db.get().c_str();
-        std::lock_guard<std::mutex> guard(g_cover_lock);
+static std::map<std::string, TrackRec> g_db;              // id -> 记录
+static std::map<std::string, std::string> g_cover_cache;  // 封面地址 -> 图片字节
+
+static const char kTrackScheme[] = "netease://song/";
+
+static std::string make_track_path(const std::string& id) { return std::string(kTrackScheme) + id; }
+
+static bool parse_track_path(const char* path, std::string& id) {
+    if (!path) return false;
+    const size_t n = sizeof(kTrackScheme) - 1;
+    if (strncmp(path, kTrackScheme, n) != 0) return false;
+    id = path + n;
+    return !id.empty();
+}
+
+// 制表符/换行会把配置里的行格式搞坏，存之前先替换掉
+static std::string one_line(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+    }
+    return out;
+}
+
+// cfg_var 不能在静态初始化阶段读，所以延迟到第一次用到时
+static void db_load() {
+    std::call_once(g_db_once, [] {
+        std::string raw = cfg_track_db.get().c_str();
+        std::lock_guard<std::mutex> guard(g_db_lock);
         size_t pos = 0;
         while (pos < raw.size()) {
             size_t nl = raw.find('\n', pos);
             std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
             pos = (nl == std::string::npos) ? raw.size() : nl + 1;
-            size_t tab = line.find('\t');
-            if (tab == std::string::npos || tab == 0) continue;
-            g_cover_of[line.substr(0, tab)] = line.substr(tab + 1);
+
+            std::vector<std::string> f;
+            size_t start = 0;
+            for (;;) {
+                size_t tab = line.find('\t', start);
+                f.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+                if (tab == std::string::npos) break;
+                start = tab + 1;
+            }
+            if (f.size() < 9 || f[0].empty()) continue;   // 旧格式/坏行直接跳过
+
+            TrackRec r;
+            r.id = f[0];
+            r.url = f[1];
+            r.title = f[2];
+            r.artist = f[3];
+            r.album = f[4];
+            r.duration = atoi(f[5].c_str());
+            r.bitrate = atoi(f[6].c_str());
+            r.codec = f[7];
+            r.cover = f[8];
+            g_db[r.id] = r;
         }
     });
 }
 
-static void save_cover_db() {
+// keep 指向本次刚写入的记录：库太大时只淘汰这批以外的旧记录，
+// 不能整个 clear()，否则刚加的也跟着没了。
+static void db_save(const std::vector<TrackRec>* keep = nullptr) {
+    db_load();   // 保险：别在还没载入时把配置写成空的
     std::string s;
     {
-        std::lock_guard<std::mutex> guard(g_cover_lock);
-        if (g_cover_of.size() > 800) g_cover_of.clear();   // 简单限个上限，别无限膨胀
-        s.reserve(g_cover_of.size() * 96);
-        for (const auto& kv : g_cover_of) {
-            s += kv.first;
-            s += '\t';
-            s += kv.second;
-            s += '\n';
+        std::lock_guard<std::mutex> guard(g_db_lock);
+        if (keep && g_db.size() > 600) {
+            std::set<std::string> keepIds;
+            for (const auto& r : *keep) keepIds.insert(r.id);
+            for (auto it = g_db.begin(); it != g_db.end() && g_db.size() > 600;) {
+                if (keepIds.find(it->first) == keepIds.end()) {
+                    it = g_db.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        s.reserve(g_db.size() * 160);
+        for (const auto& kv : g_db) {
+            const TrackRec& r = kv.second;
+            s += one_line(r.id);      s += '\t';
+            s += one_line(r.url);     s += '\t';
+            s += one_line(r.title);   s += '\t';
+            s += one_line(r.artist);  s += '\t';
+            s += one_line(r.album);   s += '\t';
+            s += std::to_string(r.duration); s += '\t';
+            s += std::to_string(r.bitrate);  s += '\t';
+            s += one_line(r.codec);   s += '\t';
+            s += one_line(r.cover);   s += '\n';
         }
     }
-    cfg_cover_db = s.c_str();
+    cfg_track_db = s.c_str();
 }
 
-static void register_cover(const std::string& track_url, const std::string& cover_url) {
-    if (track_url.empty() || cover_url.empty()) return;
-    ensure_cover_db_loaded();
-    std::lock_guard<std::mutex> guard(g_cover_lock);
-    g_cover_of[track_url] = cover_url;
+static bool db_get(const std::string& id, TrackRec& out) {
+    db_load();
+    std::lock_guard<std::mutex> guard(g_db_lock);
+    auto it = g_db.find(id);
+    if (it == g_db.end()) return false;
+    out = it->second;
+    return true;
+}
+
+static void db_put(const TrackRec& r) {
+    db_load();
+    std::lock_guard<std::mutex> guard(g_db_lock);
+    g_db[r.id] = r;
+}
+
+// 记录 -> fb2k 的 file_info。标题写成「歌手 - 曲名」：播放列表默认显示的就是 %title%，
+// 这样不改列设置也能一眼看出是哪首歌；artist / album 仍然单独保留。
+static void fill_info(const TrackRec& r, file_info& info) {
+    pfc::string8 title;
+    if (!r.artist.empty()) {
+        title = r.artist.c_str();
+        title += " - ";
+    }
+    title += r.title.c_str();
+    info.meta_set("title", title.get_ptr());
+
+    if (!r.artist.empty()) info.meta_set("artist", r.artist.c_str());
+    if (!r.album.empty()) info.meta_set("album", r.album.c_str());
+    if (!r.id.empty()) info.meta_set("netease_id", r.id.c_str());
+    if (r.duration > 0) info.set_length(static_cast<double>(r.duration));
+    if (r.bitrate > 0) info.info_set_bitrate(r.bitrate / 1000);
+    if (!r.codec.empty()) info.info_set("codec", r.codec.c_str());
 }
 
 // 网易云图床支持 ?param=WxH 缩放，没必要拉原图
@@ -144,44 +239,146 @@ static std::string cover_thumb_url(const std::string& url) {
     return url + (url.find('?') == std::string::npos ? "?param=300y300" : "&param=300y300");
 }
 
-// 给「我们自己加进去的直链」提供封面
+// ---------------------------------------------------------------- 输入插件
+// 只做三件事：认出 netease://song/<id>、给出元信息、解码时转交真实直链。
+// 因为条目路径不是 http，fb2k 的「流里的空标签覆盖元信息」这条路根本走不到。
+class netease_info_reader : public input_info_reader {
+public:
+    explicit netease_info_reader(const TrackRec& r) { fill_info(r, m_info); }
+
+    t_uint32 get_subsong_count() override { return 1; }
+    t_uint32 get_subsong(t_uint32) override { return 0; }
+
+    void get_info(t_uint32, file_info& out, abort_callback& abort) override {
+        abort.check();
+        out.copy(m_info);
+    }
+
+    t_filestats get_file_stats(abort_callback&) override { return foobar2000_io::filestats_invalid; }
+
+private:
+    file_info_impl m_info;
+};
+
+// 网易云的直链几小时就过期，隔天再播必然失效。这里拿 cookie 现取一条新的，
+// 顺便把新地址写回歌曲库（只写内存，落盘留给下次「添加每日推荐」时一起做，
+// 避免在解码线程里改配置）。
+static std::string refresh_url(const std::string& id) {
+    std::string cookie = ncm::normalize_cookie(cfg_cookie.get().c_str());
+    if (cookie.empty()) return std::string();
+
+    std::vector<std::string> ids(1, id);
+    std::map<std::string, ncm::SongUrl> got;
+    std::string err;
+    if (!ncm::fetch_urls(cookie, ids, ncm::level_name(static_cast<int>(cfg_level.get())), got, &err))
+        return std::string();
+
+    auto it = got.find(id);
+    if (it == got.end() || it->second.url.empty()) return std::string();
+
+    TrackRec r;
+    if (db_get(id, r)) {
+        r.url = it->second.url;
+        if (it->second.bitrate > 0) r.bitrate = it->second.bitrate;
+        if (!it->second.type.empty()) r.codec = it->second.type;
+        db_put(r);
+    }
+    return it->second.url;
+}
+
+class netease_input : public input_entry {
+public:
+    bool is_our_content_type(const char*) override { return false; }
+
+    bool is_our_path(const char* path, const char*) override {
+        std::string id;
+        return parse_track_path(path, id);
+    }
+
+    void open_for_decoding(service_ptr_t<input_decoder>& out, service_ptr_t<file>, const char* path,
+                           abort_callback& abort) override {
+        TrackRec r;
+        if (!lookup(path, r)) throw exception_io_not_found();
+
+        try {
+            input_entry::g_open_for_decoding(out, nullptr, r.url.c_str(), abort, true);
+            return;
+        } catch (const exception_aborted&) {
+            throw;
+        } catch (...) {
+            // 多半是直链过期了，下面换一条新的再试
+        }
+
+        std::string fresh = refresh_url(r.id);
+        if (fresh.empty()) throw exception_io_not_found();
+        // from_redirect = true，否则又会转回我们自己，死循环
+        input_entry::g_open_for_decoding(out, nullptr, fresh.c_str(), abort, true);
+    }
+
+    void open_for_info_read(service_ptr_t<input_info_reader>& out, service_ptr_t<file>, const char* path,
+                            abort_callback& abort) override {
+        abort.check();
+        TrackRec r;
+        if (!lookup(path, r)) throw exception_io_not_found();
+        out = new service_impl_t<netease_info_reader>(r);
+    }
+
+    void open_for_info_write(service_ptr_t<input_info_writer>&, service_ptr_t<file>, const char*,
+                             abort_callback&) override {
+        throw exception_tagging_unsupported();   // 远程流改不了标签，也说得通
+    }
+
+    void get_extended_data(service_ptr_t<file>, const playable_location&, const GUID&,
+                           mem_block_container& out, abort_callback&) override {
+        out.reset();
+    }
+
+    unsigned get_flags() override { return flag_redirect; }
+
+private:
+    static bool lookup(const char* path, TrackRec& out) {
+        std::string id;
+        if (!parse_track_path(path, id)) return false;
+        return db_get(id, out);
+    }
+};
+
+static service_factory_single_t<netease_input> g_input_factory;
+
+// ---------------------------------------------------------------- 封面
+// 条目路径是 netease://song/<id>，所以这里能稳稳地认领，不会被当成「远程路径不提供封面」。
 class netease_art_extractor : public album_art_extractor {
 public:
     bool is_our_path(const char* path, const char*) override {
-        if (!path) return false;
-        ensure_cover_db_loaded();
-        std::lock_guard<std::mutex> guard(g_cover_lock);
-        return g_cover_of.find(path) != g_cover_of.end();
+        std::string id;
+        if (!parse_track_path(path, id)) return false;
+        TrackRec r;
+        return db_get(id, r) && !r.cover.empty();
     }
 
     album_art_extractor_instance_ptr open(file_ptr, const char* path, abort_callback& abort) override {
         service_ptr_t<album_art_extractor_instance_simple> inst =
             new service_impl_t<album_art_extractor_instance_simple>();
 
-        ensure_cover_db_loaded();
-        std::string cover;
-        {
-            std::lock_guard<std::mutex> guard(g_cover_lock);
-            auto it = g_cover_of.find(path ? path : "");
-            // 不认识就返回空实例（等于「没有封面」），不会打断别的提取器
-            if (it == g_cover_of.end()) return inst;
-            cover = it->second;
-        }
+        std::string id;
+        TrackRec r;
+        // 不认识就返回空实例（等于「没有封面」），不会打断别的提取器
+        if (!parse_track_path(path, id) || !db_get(id, r) || r.cover.empty()) return inst;
 
         std::string bytes;
         {
-            std::lock_guard<std::mutex> guard(g_cover_lock);
-            auto it = g_cover_cache.find(cover);
+            std::lock_guard<std::mutex> guard(g_db_lock);
+            auto it = g_cover_cache.find(r.cover);
             if (it != g_cover_cache.end()) bytes = it->second;
         }
         if (bytes.empty()) {
             std::string err;
-            if (!ncm::http_get(cover_thumb_url(cover), bytes, &err) || bytes.empty()) {
+            if (!ncm::http_get(cover_thumb_url(r.cover), bytes, &err) || bytes.empty()) {
                 console::printf("foo_netease: 取封面失败（%s）", err.c_str());
                 return inst;
             }
-            std::lock_guard<std::mutex> guard(g_cover_lock);
-            g_cover_cache[cover] = bytes;
+            std::lock_guard<std::mutex> guard(g_db_lock);
+            g_cover_cache[r.cover] = bytes;
         }
 
         abort.check();
@@ -192,42 +389,18 @@ public:
 
 static service_factory_single_t<netease_art_extractor> g_art_factory;
 
-// 把网易云接口给的元信息灌进 metadb。不落盘、不改文件，只在内存里挂一份「提示」，
-// 播放列表和属性页立刻就能看到，真正播放时 fb2k 会用流里的真实信息覆盖它。
-static void apply_metadata(const metadb_handle_list& handles,
-                           const std::vector<const ncm::Song*>& songs,
-                           const std::map<std::string, ncm::SongUrl>& urls) {
+// 把元信息灌进 metadb，让播放列表一加进来就显示「歌手 - 曲名」，
+// 属性页里立刻有标题 / 艺术家 / 专辑 / 时长 / 码率，不用等 fb2k 异步读一遍。
+// fresh = true：这份信息就是「从文件里读到的」，后面不会被重新读取覆盖掉。
+static void apply_metadata(const metadb_handle_list& handles, const std::vector<TrackRec>& recs) {
     if (handles.get_count() == 0) return;
     metadb_hint_list_v3::ptr hints = metadb_hint_list_v3::create();
     if (hints.is_empty()) return;
 
-    for (t_size i = 0; i < handles.get_count() && i < songs.size(); ++i) {
-        const ncm::Song& s = *songs[i];
-
+    for (t_size i = 0; i < handles.get_count() && i < recs.size(); ++i) {
         file_info_impl info;
-
-        // 标题写成「歌手 - 曲名」：播放列表默认显示的就是 %title%，
-        // 这样不用改列设置也能一眼看出是哪首歌。artist / album 仍然单独保留。
-        pfc::string8 title;
-        if (!s.artist.empty()) {
-            title = s.artist.c_str();
-            title += " - ";
-        }
-        title += s.title.c_str();
-        info.meta_set("title", title.get_ptr());
-
-        if (!s.artist.empty()) info.meta_set("artist", s.artist.c_str());
-        if (!s.album.empty()) info.meta_set("album", s.album.c_str());
-        if (!s.id.empty()) info.meta_set("netease_id", s.id.c_str());
-        if (s.duration_sec > 0) info.set_length(static_cast<double>(s.duration_sec));
-
-        auto it = urls.find(s.id);
-        if (it != urls.end()) {
-            if (it->second.bitrate > 0) info.info_set_bitrate(it->second.bitrate / 1000);
-            if (!it->second.type.empty()) info.info_set("codec", it->second.type.c_str());
-        }
-
-        hints->add_hint_forced(handles[i], info, foobar2000_io::filestats_invalid, false);
+        fill_info(recs[i], info);
+        hints->add_hint_forced(handles[i], info, foobar2000_io::filestats_invalid, true);
     }
     hints->on_done();
 }
@@ -371,30 +544,43 @@ public:
         try {
             abort_callback_dummy aborter;
             metadb_handle_list handles;
-            std::vector<const ncm::Song*> meta;
+            std::vector<TrackRec> recs;
 
-            // 直接用直链建条目：不做任何格式探测（fb2k 只在真正播放时才认格式），
-            // 也就不会再出现「把 m3u 文件本身当成一个条目塞进播放列表」那种事
+            // 条目路径用 netease://song/<id>，同时把直链/元信息/封面存进自己的歌曲库。
+            // fb2k 之后取信息、取封面、解码全部走我们注册的 input / art 插件，
+            // 所以不会出现「播放时元信息被流里的空标签顶掉」和「封面不显示」。
             auto mdb = metadb::get();
             for (const auto& s : m_songs) {
                 auto it = m_urls.find(s.id);
                 if (it == m_urls.end() || it->second.url.empty()) continue;
-                metadb_handle_ptr h = mdb->handle_create(it->second.url.c_str(), 0);
+
+                TrackRec r;
+                r.id = s.id;
+                r.url = it->second.url;
+                r.title = s.title;
+                r.artist = s.artist;
+                r.album = s.album;
+                r.cover = s.cover;
+                r.duration = s.duration_sec;
+                r.bitrate = it->second.bitrate;
+                r.codec = it->second.type;
+                db_put(r);
+
+                metadb_handle_ptr h = mdb->handle_create(make_track_path(s.id).c_str(), 0);
                 if (!h.is_valid()) continue;
                 handles.add_item(h);
-                meta.push_back(&s);
-                register_cover(it->second.url, s.cover);
+                recs.push_back(r);
             }
-            save_cover_db();   // 存下来，下次启动封面还在
+            db_save(&recs);   // 存下来：下次启动、以及直链过期后，元信息和封面都还在
 
             if (handles.get_count() == 0) {
                 popup_message::g_show("生成的播放列表是空的（直链可能已失效）", "网易云音乐");
                 return;
             }
 
-            // 把接口给的元信息灌进 metadb：播放列表立刻就能显示「歌手 - 曲名」，
+            // 把元信息灌进 metadb：播放列表立刻就能显示「歌手 - 曲名」，
             // 属性页里有标题 / 艺术家 / 专辑 / 时长 / 码率
-            apply_metadata(handles, meta, m_urls);
+            apply_metadata(handles, recs);
 
             // create_playlist_ex 只在 playlist_manager_v4 及以上，基类里没有
             auto pm = playlist_manager_v4::get();

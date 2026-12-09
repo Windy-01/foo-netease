@@ -352,6 +352,10 @@ bool http_get(const std::string& url, std::string& out, std::string* err) {
     std::wstring wheaders = widen(headers);
 
     bool ok = false;
+    // 网易云图床有时会 302 到另一个 CDN 域名，默认策略是「不跟随」，这里放开
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+
     if (!WinHttpSendRequest(request, wheaders.c_str(), static_cast<DWORD>(-1),
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
         set_err("发送失败（网络不通或超时）");
