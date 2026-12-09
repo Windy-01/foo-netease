@@ -28,11 +28,13 @@
 #include <SDK/album_art.h>      // album_art_extractor / album_art_ids
 #include <SDK/album_art_helpers.h>
 
+#include <algorithm>   // std::shuffle / std::min
 #include <cstdio>   // swprintf_s
 #include <cstdlib>  // atoi
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <random>   // std::mt19937（心动模式替代方案里打乱歌单）
 #include <set>
 #include <string>
 #include <utility>
@@ -43,7 +45,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.6",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.7",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -579,6 +581,75 @@ static void grab_now_playing(pfc::string8& title, pfc::string8& artist) {
     if (tfc->compile(script, "%artist%")) track->format_title(nullptr, artist, script, nullptr);
 }
 
+// ---------------------------------------------------------------- 心动模式替代方案
+// 官方的 /api/playmode/intelligence/list 实测只认「我喜欢的音乐」
+// （playlist.specialType == 5）：普通歌单、官方榜单统统回 code=400「不支持该歌单类型」。
+// 所以普通歌单走这条路：从歌单里随机取几首当种子，每首扩散 5 首相似歌曲
+// （/api/v1/discovery/simiSong 一次固定给 5 首，limit/offset 都不生效），
+// 再按「1 首歌单原曲 + 2 首相似」交错，凑够 want 首。
+static bool build_simi_queue(const std::string& cookie, const std::string& playlist_id, int want,
+                             std::vector<ncm::Song>& out, std::string* err, abort_callback& abort) {
+    out.clear();
+    if (want <= 0) want = 30;
+    const size_t target = static_cast<size_t>(want);
+
+    std::vector<ncm::Song> pool;
+    if (!ncm::fetch_playlist(cookie, playlist_id, pool, err)) return false;
+
+    // 打乱，每次点出来不一样（用 random_device，不依赖 GetTickCount64 的 SDK 版本宏）
+    std::mt19937 rng(std::random_device{}());
+    std::shuffle(pool.begin(), pool.end(), rng);
+
+    // 至少 1/4 来自歌单原曲，剩下靠相似歌曲扩散
+    const size_t base = (std::min)(target / 4 + 1, pool.size());
+    size_t seed_count = (target > base) ? (target - base + 4) / 5 : 1;   // 每个种子平均给 5 首
+    if (seed_count < 2) seed_count = 2;
+    if (seed_count > 8) seed_count = 8;                                  // 别把接口打太多
+    if (seed_count > pool.size()) seed_count = pool.size();
+
+    std::set<std::string> seen;
+    std::vector<ncm::Song> from_pl, from_simi;
+    auto take = [&](const ncm::Song& s, std::vector<ncm::Song>& dst) {
+        if (s.id.empty() || s.title.empty()) return;
+        if (!seen.insert(s.id).second) return;   // 同一首歌别重复进队列
+        dst.push_back(s);
+    };
+
+    for (size_t i = 0; i < base; ++i) take(pool[i], from_pl);
+
+    for (size_t i = 0; i < seed_count; ++i) {
+        abort.check();
+        std::vector<ncm::Song> simi;
+        std::string e2;
+        // 某一首扩散失败就跳过，不影响整体
+        if (!ncm::fetch_simi(cookie, pool[i].id, 5, simi, &e2)) continue;
+        for (const auto& s : simi) take(s, from_simi);
+    }
+
+    // 相似歌曲不够就用歌单剩下的补（顺手保证交错时原曲够用）
+    for (size_t i = base; i < pool.size() && from_pl.size() < target; ++i) take(pool[i], from_pl);
+
+    if (from_pl.empty() && from_simi.empty()) {
+        if (err) *err = "既没读到歌单里的歌，也没拿到相似歌曲";
+        return false;
+    }
+
+    size_t ip = 0, is = 0;
+    while (out.size() < target) {
+        bool moved = false;
+        if (ip < from_pl.size()) {
+            out.push_back(from_pl[ip++]);
+            moved = true;
+        }
+        for (int k = 0; k < 2 && out.size() < target && is < from_simi.size(); ++k) {
+            out.push_back(from_simi[is++]);
+            moved = true;
+        }
+        if (!moved) break;
+    }
+    return !out.empty();
+}
+
 // ---------------------------------------------------------------- 后台任务
 class netease_task : public threaded_process_callback {
 public:
@@ -612,36 +683,43 @@ public:
             } else {
                 status.set_item("解析种子歌曲…");
                 status.set_progress(10, 100);
+
+                // 种子只是「原生心动模式」的入口。拿不到种子不该直接报错 ——
+                // 替代方案（歌单 + 相似歌曲）根本不需要种子。
                 std::string seed;
+                std::string seed_err;
+                bool seed_ok = false;
                 const int mode = static_cast<int>(cfg_seed_mode.get());
                 if (mode == 1) {
                     seed = cfg_seed_song.get().c_str();
+                    seed_ok = !seed.empty();
+                    if (!seed_ok) seed_err = "「种子来源」选手填 ID，但没填。";
                 } else if (mode == 2) {
                     std::vector<ncm::Song> tmp;
                     std::string e2;
-                    if (!ncm::fetch_daily(m_cookie, 1, tmp, &e2)) {
-                        m_error = "取每日推荐首曲失败：" + e2;
-                        return;
+                    if (ncm::fetch_daily(m_cookie, 1, tmp, &e2) && !tmp.empty()) {
+                        seed = tmp[0].id;
+                        seed_ok = true;
+                    } else {
+                        seed_err = "取每日推荐首曲失败：" + (e2.empty() ? std::string("返回为空") : e2);
                     }
-                    if (tmp.empty()) {
-                        m_error = "每日推荐是空的，拿不到种子歌曲。\n\n可以在设置里把「种子来源」改成手填 ID。";
-                        return;
-                    }
-                    seed = tmp[0].id;
                 } else {
                     if (m_title.get_length() == 0 && m_artist.get_length() == 0) {
-                        m_error = "当前没有正在播放的歌曲。\n\n可以改设置：心动模式种子 → 手填歌曲 ID，或每日推荐首曲。";
-                        return;
-                    }
-                    status.set_item("按当前播放歌曲搜索…");
-                    if (!ncm::search_song_id(m_cookie, m_title.get_ptr(), m_artist.get_ptr(), seed, &err)) {
-                        std::string fallback = cfg_seed_song.get().c_str();
-                        if (fallback.empty()) {
-                            m_error = "按当前歌曲搜不到：" + err +
-                                      "\n\n可以在设置里把「种子来源」改成手填 ID。";
-                            return;
+                        seed_err = "当前没有正在播放的歌曲。";
+                    } else {
+                        status.set_item("按当前播放歌曲搜索…");
+                        std::string e2;
+                        if (ncm::search_song_id(m_cookie, m_title.get_ptr(), m_artist.get_ptr(), seed, &e2)) {
+                            seed_ok = true;
+                        } else {
+                            std::string fb = cfg_seed_song.get().c_str();
+                            if (!fb.empty()) {
+                                seed = fb;
+                                seed_ok = true;
+                            } else {
+                                seed_err = "按当前歌曲搜不到：" + e2;
+                            }
                         }
-                        seed = fallback;
                     }
                 }
 
@@ -654,11 +732,45 @@ public:
 
                 status.set_item("拉取心动模式…");
                 status.set_progress(30, 100);
-                if (!ncm::fetch_intelligence(m_cookie, seed, playlist_id, songs, &err)) {
-                    m_error = "心动模式失败：" + err;
-                    return;
+                std::string e_intel;
+                bool unsupported = false;
+                const bool native_ok =
+                    seed_ok && ncm::fetch_intelligence(m_cookie, seed, playlist_id, songs, &e_intel, &unsupported);
+
+                if (!native_ok) {
+                    if (!unsupported && seed_ok) {
+                        // 歌单类型没问题、种子也有，那是别的原因（网络 / cookie），如实报
+                        m_error = "心动模式失败：" + e_intel;
+                        return;
+                    }
+
+                    // 官方接口只认「我喜欢的音乐」，普通歌单会回 code=400「不支持该歌单类型」。
+                    // 这里退回「歌单 + 相似歌曲」的拼法，行为上接近心动模式。
+                    const std::string why =
+                        unsupported ? "官方心动模式接口只支持「我喜欢的音乐」这个歌单类型" : seed_err;
+                    status.set_item("改用相似歌曲拼队列…");
+                    status.set_progress(40, 100);
+                    std::string e_fb;
+                    // 多拼 8 首当余量：VIP / 版权受限的拿不到直链，会被后面过滤掉
+                    const int want_n = (cfg_count.get() > 0) ? static_cast<int>(cfg_count.get()) : 30;
+                    if (!build_simi_queue(m_cookie, playlist_id, want_n + 8, songs, &e_fb, abort)) {
+                        m_error = "心动模式用不了：" + why + "\n\n替代方案也失败了：" +
+                                  (e_fb.empty() ? std::string("没拿到任何歌") : e_fb) +
+                                  "\n\n（可以在设置里把歌单换成「我喜欢的音乐」，就能走官方接口）";
+                        return;
+                    }
+                    console::printf("foo_netease: 心动模式改用相似歌曲方案（%s）", why.c_str());
                 }
             }
+
+            // 官方心动模式接口一次吐整条队列（count 参数不生效，实测 111 首），
+            // 替代方案自己就能控制长度。这里先留点余量 —— 拿不到直链的会被丢掉，
+            // 真正的裁剪放在筛选之后。
+            const size_t want_count =
+                (m_mode == mode_intelligence)
+                    ? static_cast<size_t>(cfg_count.get() > 0 ? cfg_count.get() : 30)
+                    : 0;
+            if (m_mode == mode_intelligence && songs.size() > want_count + 8) songs.resize(want_count + 8);
 
             abort.check();
             m_total = songs.size();
@@ -691,6 +803,9 @@ public:
                 if (it == urls.end() || it->second.url.empty()) continue;
                 m_songs.push_back(s);
             }
+
+            // 过滤掉拿不到直链的之后再裁到「数量」，这样少几首 VIP 也不会凑不满
+            if (m_mode == mode_intelligence && m_songs.size() > want_count) m_songs.resize(want_count);
 
             status.set_progress(100, 100);
         } catch (const exception_aborted&) {

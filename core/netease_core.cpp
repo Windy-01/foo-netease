@@ -446,7 +446,9 @@ bool fetch_daily(const std::string& cookie, int limit, std::vector<Song>& out, s
 }
 
 bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_id,
-                        const std::string& playlist_id, std::vector<Song>& out, std::string* err) {
+                        const std::string& playlist_id, std::vector<Song>& out,
+                        std::string* err, bool* unsupported) {
+    if (unsupported) *unsupported = false;
     if (seed_song_id.empty() || playlist_id.empty()) {
         if (err) *err = "心动模式缺少种子歌曲 ID 或歌单 ID";
         return false;
@@ -470,6 +472,15 @@ bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_
         if (err) *err = "JSON 解析失败：" + perr;
         return false;
     }
+    // 先看业务码：这个接口的「不支持该歌单类型」是 code=400，
+    // data 是 null，光看 data 分不清是「没歌」还是「歌单不认」
+    int64_t code = root.get_int("code", -1);
+    if (code != 200) {
+        std::string msg = root.get_str("message");
+        if (unsupported && code == 400 && msg.find("歌单类型") != std::string::npos) *unsupported = true;
+        if (err) *err = "code=" + std::to_string(code) + (msg.empty() ? std::string() : " " + msg);
+        return false;
+    }
     const nj::Value* data = root.find("data");
     if (!data || !data->is_array() || data->arr.empty()) {
         if (err) *err = "心动模式没有返回歌曲（歌单 ID 是否真实存在？种子 ID 是否正确？）";
@@ -480,6 +491,76 @@ bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_
         const nj::Value* info = item.find("songInfo");
         if (!info) continue;
         Song s = parse_song(*info);
+        if (!s.id.empty() && !s.title.empty()) out.push_back(s);
+    }
+    return !out.empty();
+}
+
+bool fetch_playlist(const std::string& cookie, const std::string& playlist_id,
+                    std::vector<Song>& out, std::string* err) {
+    out.clear();
+    if (!all_digits(playlist_id)) {
+        if (err) *err = "歌单 ID 必须是纯数字（地址栏 playlist?id= 后面那串）";
+        return false;
+    }
+    std::string body = "{\"id\":" + playlist_id + ",\"n\":1000,\"s\":8,\"csrf_token\":\"\"}";
+    std::string resp = eapi_call("/api/v6/playlist/detail", body, cookie, err);
+    if (resp.empty()) {
+        if (err && err->empty()) *err = "取歌单响应为空";
+        return false;
+    }
+    nj::Value root;
+    std::string perr;
+    if (!nj::parse(resp, root, &perr)) {
+        if (err) *err = "歌单 JSON 解析失败：" + perr;
+        return false;
+    }
+    int64_t code = root.get_int("code", -1);
+    if (code != 200) {
+        if (err) *err = "歌单接口 code=" + std::to_string(code);
+        return false;
+    }
+    const nj::Value* pl = root.find("playlist");
+    const nj::Value* tracks = pl ? pl->find("tracks") : nullptr;
+    if (!tracks || !tracks->is_array() || tracks->arr.empty()) {
+        if (err) *err = "歌单是空的（ID 是否正确？是不是别人的私密歌单？）";
+        return false;
+    }
+    for (const auto& item : tracks->arr) {
+        Song s = parse_song(item);
+        if (!s.id.empty() && !s.title.empty()) out.push_back(s);
+    }
+    return !out.empty();
+}
+
+bool fetch_simi(const std::string& cookie, const std::string& song_id, int limit,
+                std::vector<Song>& out, std::string* err) {
+    out.clear();
+    if (!all_digits(song_id)) {
+        if (err) *err = "种子歌曲 ID 必须是纯数字";
+        return false;
+    }
+    // 实测这个接口一次就给 5 首，limit 再大也没用，offset 也不翻页
+    std::string body = "{\"songid\":" + song_id + ",\"limit\":" +
+                       std::to_string(limit > 0 ? limit : 5) + ",\"offset\":0,\"csrf_token\":\"\"}";
+    std::string resp = eapi_call("/api/v1/discovery/simiSong", body, cookie, err);
+    if (resp.empty()) {
+        if (err && err->empty()) *err = "相似歌曲响应为空";
+        return false;
+    }
+    nj::Value root;
+    std::string perr;
+    if (!nj::parse(resp, root, &perr)) {
+        if (err) *err = "相似歌曲 JSON 解析失败：" + perr;
+        return false;
+    }
+    const nj::Value* songs = root.find("songs");
+    if (!songs || !songs->is_array() || songs->arr.empty()) {
+        if (err) *err = "没有相似歌曲";
+        return false;
+    }
+    for (const auto& item : songs->arr) {
+        Song s = parse_song(item);
         if (!s.id.empty() && !s.title.empty()) out.push_back(s);
     }
     return !out.empty();

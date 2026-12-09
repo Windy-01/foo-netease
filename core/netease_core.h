@@ -52,9 +52,24 @@ std::string eapi_call(const std::string& path, const std::string& body_json,
 // 每日推荐：/api/v3/discovery/recommend/songs
 bool fetch_daily(const std::string& cookie, int limit, std::vector<Song>& out, std::string* err);
 
-// 心动模式：/api/playmode/intelligence/list（需要种子 songId + 一个真实歌单 id）
+// 心动模式：/api/playmode/intelligence/list（需要种子 songId + 一个歌单 id）
+//
+// 实测（2026-12）：这个接口只认「我喜欢的音乐」（playlist.specialType == 5）。
+// 普通歌单 / 官方榜单都会返回 code=400 + "不支持该歌单类型"。
+// 遇到这种情况把 unsupported 置 true 并返回 false，让上层走替代方案，
+// 而不是弹一个用户没法处理的错误。
 bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_id,
-                        const std::string& playlist_id, std::vector<Song>& out, std::string* err);
+                        const std::string& playlist_id, std::vector<Song>& out,
+                        std::string* err, bool* unsupported = nullptr);
+
+// 歌单内容：/api/v6/playlist/detail（n=1000，够覆盖几千首的歌单）
+bool fetch_playlist(const std::string& cookie, const std::string& playlist_id,
+                    std::vector<Song>& out, std::string* err);
+
+// 相似歌曲：/api/v1/discovery/simiSong。一次最多给 5 首（limit/offset 都不生效），
+// 返回的是旧版字段（artists / album / duration），parse_song 已经兼容。
+bool fetch_simi(const std::string& cookie, const std::string& song_id, int limit,
+                std::vector<Song>& out, std::string* err);
 
 // 按「歌名 + 歌手」搜一个 songId（用于「以当前播放歌曲为种子」）
 bool search_song_id(const std::string& cookie, const std::string& title,
