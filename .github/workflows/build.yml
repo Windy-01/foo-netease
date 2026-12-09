@@ -145,29 +145,6 @@ jobs:
           }
           "sdk_dir=$dest" >> $env:GITHUB_ENV
 
-      - name: 准备 WTL（fb2k SDK 的 helpers 头依赖 WTL，官方 SDK 不自带）
-        shell: pwsh
-        run: |
-          # 固定 commit，免得上游改动让 CI 莫名其妙变色
-          $sha = '065ef5597383c1231bd4892cf8e94331b29bdb97'
-          $zip = Join-Path $env:RUNNER_TEMP 'wtl.zip'
-          $dir = Join-Path $env:RUNNER_TEMP 'wtl'
-          Invoke-WebRequest -Uri "https://codeload.github.com/Win32-WTL/WTL/zip/$sha" `
-                            -OutFile $zip -UseBasicParsing
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-
-          $atlapp = Get-ChildItem -LiteralPath $dir -Filter 'atlapp.h' -Recurse -File |
-                    Select-Object -First 1
-          if (-not $atlapp) { throw 'WTL 包里没找到 atlapp.h' }
-          $inc = Split-Path -Parent $atlapp.FullName
-          Write-Host "WTL Include：$inc"
-
-          # SDK 自带的工程（helpers）的 include 路径是 ..（= foobar2000）和 ../..（= SDK 根），
-          # 所以把 WTL 头直接摊进 foobar2000 目录，<atlapp.h> 就能被找到
-          $dst = Join-Path $env:sdk_dir 'foobar2000'
-          Copy-Item -Path (Join-Path $inc '*.h') -Destination $dst -Force
-          Get-ChildItem -LiteralPath $dst -Filter 'atl*.h' | Select-Object -ExpandProperty Name
-
       - name: 把工程放进 SDK 树
         shell: pwsh
         env:
@@ -189,9 +166,9 @@ jobs:
           "proj_copy=$dest" >> $env:GITHUB_ENV
           Get-ChildItem -LiteralPath $dest | Select-Object -ExpandProperty Name
 
-      # ATL 的头目录（atlmfc\include）只由 vcvars 写进 INCLUDE 环境变量，
-      # 光有 setup-msbuild 的话 SDK 的 helpers 工程会 error C1083: atlbase.h
-      - name: 准备 MSVC 环境（含 ATL）
+      # 跑一遍 vcvars：把 INCLUDE/LIB/PATH（含 Windows SDK、ATL）配齐，
+      # 免得 rc.exe / cl 依赖的环境变量是空的。setup-msbuild 只加 PATH，不做这个。
+      - name: 准备 MSVC 环境
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64

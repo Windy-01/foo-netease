@@ -5,8 +5,7 @@
 //
 // 网络与签名逻辑在 ../core/netease_core.cpp（纯 Win32，可独立编译测试），
 // 这里只负责：读配置、开进度框、跑任务、把 m3u8 变成播放列表条目。
-#include <helpers/foobar2000+atl.h>
-#include <helpers/atl-misc.h>
+#include <SDK/foobar2000.h>   // 纯 SDK 总头（不含 ATL/WTL），必须先于其他 SDK 头
 #include <SDK/cfg_var.h>
 #include <SDK/threaded_process.h>
 #include <SDK/playlist_loader.h>
@@ -24,6 +23,7 @@
 #include <SDK/filesystem.h>
 #include <SDK/service_impl.h>
 #include <SDK/abort_callback_impl.h>
+#include <SDK/coreDarkMode.h>   // 暗色模式钩子（SDK 自带，不需要 helpers/libPPUI）
 
 #include <cstdio>   // swprintf_s
 #include <cstring>
@@ -152,6 +152,10 @@ public:
                     std::string e2;
                     if (!ncm::fetch_daily(m_cookie, 1, tmp, &e2)) {
                         m_error = "取每日推荐首曲失败：" + e2;
+                        return;
+                    }
+                    if (tmp.empty()) {
+                        m_error = "每日推荐是空的，拿不到种子歌曲。\n\n可以在设置里把「种子来源」改成手填 ID。";
                         return;
                     }
                     seed = tmp[0].id;
@@ -344,14 +348,25 @@ public:
 static mainmenu_commands_factory_t<netease_menu> g_menu_factory;
 
 // ---------------------------------------------------------------- 设置页
-class netease_prefs : public CDialogImpl<netease_prefs>, public preferences_page_instance {
+// 纯 Win32 对话框（不用 ATL/WTL）。fb2k 的 helpers 头依赖 WTL，而官方 SDK 并不带
+// WTL、ATL 的 include/lib 也不在 MSBuild 默认路径里，索性自己写 DialogProc，
+// 这样编译只需要 MSVC + SDK。
+class netease_prefs : public preferences_page_instance {
 public:
-    explicit netease_prefs(preferences_page_callback::ptr callback) : m_callback(callback) {}
+    netease_prefs(fb2k::hwnd_t parent, preferences_page_callback::ptr callback) : m_callback(callback) {
+        m_hwnd = CreateDialogParam(core_api::get_my_instance(), MAKEINTRESOURCE(IDD_PREFS),
+                                   parent, &netease_prefs::dlg_proc,
+                                   reinterpret_cast<LPARAM>(this));
+    }
 
-    enum { IDD = IDD_PREFS };
+    ~netease_prefs() {
+        if (m_hwnd) DestroyWindow(m_hwnd);
+    }
 
     t_uint32 get_state() override {
-        t_uint32 state = preferences_state::resettable;
+        // dark_mode_supported 必须报，否则暗色主题下这一页会是刺眼的白底，
+        // 跟参数选项里其他页不一致。
+        t_uint32 state = preferences_state::resettable | preferences_state::dark_mode_supported;
         if (has_changed()) state |= preferences_state::changed;
         return state;
     }
@@ -362,53 +377,71 @@ public:
         cfg_seed_song = get_text(IDC_EDIT_SEEDID).get_ptr();
         cfg_seed_mode = combo_sel(IDC_COMBO_SEED);
         cfg_level = combo_sel(IDC_COMBO_LEVEL);
-        cfg_count = static_cast<int64_t>(GetDlgItemInt(IDC_EDIT_COUNT, nullptr, FALSE));
+        cfg_count = static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE));
         if (cfg_count.get() <= 0) cfg_count = 30;
-        cfg_newlist = (IsDlgButtonChecked(IDC_CHECK_NEW) == BST_CHECKED) ? 1 : 0;
+        cfg_newlist = (IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) ? 1 : 0;
         m_callback->on_state_changed();
     }
 
     void reset() override {
-        SetDlgItemText(IDC_EDIT_COOKIE, L"");
-        SetDlgItemText(IDC_EDIT_PLAYLIST, L"");
-        SetDlgItemText(IDC_EDIT_SEEDID, L"");
-        SetDlgItemInt(IDC_EDIT_COUNT, 30, FALSE);
+        SetDlgItemText(m_hwnd, IDC_EDIT_COOKIE, L"");
+        SetDlgItemText(m_hwnd, IDC_EDIT_PLAYLIST, L"");
+        SetDlgItemText(m_hwnd, IDC_EDIT_SEEDID, L"");
+        SetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, 30, FALSE);
         combo_set(IDC_COMBO_SEED, 0);
         combo_set(IDC_COMBO_LEVEL, 2);
-        CheckDlgButton(IDC_CHECK_NEW, BST_UNCHECKED);
+        CheckDlgButton(m_hwnd, IDC_CHECK_NEW, BST_UNCHECKED);
         m_callback->on_state_changed();
     }
 
-    BEGIN_MSG_MAP_EX(netease_prefs)
-    MSG_WM_INITDIALOG(on_init)
-    COMMAND_HANDLER_EX(IDC_EDIT_COOKIE, EN_CHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_EDIT_PLAYLIST, EN_CHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_EDIT_SEEDID, EN_CHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_EDIT_COUNT, EN_CHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_COMBO_SEED, CBN_SELCHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_COMBO_LEVEL, CBN_SELCHANGE, on_edit)
-    COMMAND_HANDLER_EX(IDC_CHECK_NEW, BN_CLICKED, on_edit)
-    END_MSG_MAP()
+    fb2k::hwnd_t get_wnd() override { return m_hwnd; }
 
 private:
+    HWND m_hwnd = nullptr;
     const preferences_page_callback::ptr m_callback;
+    fb2k::CCoreDarkModeHooks m_dark;   // 必须跟着对话框对象一起活着
 
-    BOOL on_init(CWindow, LPARAM) {
+    static INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_INITDIALOG) {
+            auto* self = reinterpret_cast<netease_prefs*>(lp);
+            self->m_hwnd = hwnd;
+            SetWindowLongPtr(hwnd, DWLP_USER, static_cast<LONG_PTR>(lp));
+            self->on_init();
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<netease_prefs*>(GetWindowLongPtr(hwnd, DWLP_USER));
+        if (!self) return FALSE;
+        if (msg == WM_COMMAND) {
+            self->on_command(static_cast<int>(LOWORD(wp)), static_cast<int>(HIWORD(wp)));
+            return TRUE;
+        }
+        if (msg == WM_NCDESTROY) {
+            // fb2k 会先销毁窗口再释放对象，这里把句柄清掉，析构时就不会重复 DestroyWindow
+            SetWindowLongPtr(hwnd, DWLP_USER, 0);
+            self->m_hwnd = nullptr;
+        }
+        return FALSE;
+    }
+
+    void on_init() {
+        // 让这一页跟随 fb2k 的亮/暗主题（v2.0 以前的版本里这个是空操作）
+        m_dark.AddDialogWithControls(m_hwnd);
+
         // 中文文案在这里设置，.rc 里保持纯 ASCII，避免编码问题
-        SetDlgItemText(IDC_STATIC_COOKIE, L"MUSIC_U（浏览器 cookie 里的值）");
-        SetDlgItemText(IDC_STATIC_HINT,
+        SetDlgItemText(m_hwnd, IDC_STATIC_COOKIE, L"MUSIC_U（浏览器 cookie 里的值）");
+        SetDlgItemText(m_hwnd, IDC_STATIC_HINT,
                        L"只填值即可，会自动补 os=pc。留空则无法拉取。");
-        SetDlgItemText(IDC_STATIC_PLAYLIST, L"心动模式歌单 ID");
-        SetDlgItemText(IDC_STATIC_SEED, L"心动模式种子来源");
-        SetDlgItemText(IDC_STATIC_SEEDID, L"备用种子歌曲 ID");
-        SetDlgItemText(IDC_STATIC_COUNT, L"每日推荐数量");
-        SetDlgItemText(IDC_STATIC_LEVEL, L"音质");
-        SetDlgItemText(IDC_CHECK_NEW, L"新建播放列表（不勾选则追加到当前列表）");
+        SetDlgItemText(m_hwnd, IDC_STATIC_PLAYLIST, L"心动模式歌单 ID");
+        SetDlgItemText(m_hwnd, IDC_STATIC_SEED, L"心动模式种子来源");
+        SetDlgItemText(m_hwnd, IDC_STATIC_SEEDID, L"备用种子歌曲 ID");
+        SetDlgItemText(m_hwnd, IDC_STATIC_COUNT, L"每日推荐数量");
+        SetDlgItemText(m_hwnd, IDC_STATIC_LEVEL, L"音质");
+        SetDlgItemText(m_hwnd, IDC_CHECK_NEW, L"新建播放列表（不勾选则追加到当前列表）");
 
         set_text(IDC_EDIT_COOKIE, cfg_cookie.get().c_str());
         set_text(IDC_EDIT_PLAYLIST, cfg_playlist.get().c_str());
         set_text(IDC_EDIT_SEEDID, cfg_seed_song.get().c_str());
-        SetDlgItemInt(IDC_EDIT_COUNT, static_cast<UINT>(cfg_count.get()), FALSE);
+        SetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, static_cast<UINT>(cfg_count.get()), FALSE);
 
         combo_add(IDC_COMBO_SEED, L"当前播放歌曲（自动搜 ID）");
         combo_add(IDC_COMBO_SEED, L"手填歌曲 ID");
@@ -421,35 +454,52 @@ private:
         combo_add(IDC_COMBO_LEVEL, L"无损 lossless");
         combo_set(IDC_COMBO_LEVEL, static_cast<int>(cfg_level.get()));
 
-        CheckDlgButton(IDC_CHECK_NEW, cfg_newlist.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
-        return FALSE;
+        CheckDlgButton(m_hwnd, IDC_CHECK_NEW, cfg_newlist.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
     }
 
-    void on_edit(UINT, int, CWindow) { m_callback->on_state_changed(); }
+    void on_command(int id, int code) {
+        switch (id) {
+            case IDC_EDIT_COOKIE:
+            case IDC_EDIT_PLAYLIST:
+            case IDC_EDIT_SEEDID:
+            case IDC_EDIT_COUNT:
+                if (code == EN_CHANGE) m_callback->on_state_changed();
+                break;
+            case IDC_COMBO_SEED:
+            case IDC_COMBO_LEVEL:
+                if (code == CBN_SELCHANGE) m_callback->on_state_changed();
+                break;
+            case IDC_CHECK_NEW:
+                if (code == BN_CLICKED) m_callback->on_state_changed();
+                break;
+            default:
+                break;
+        }
+    }
 
     void set_text(int id, const char* utf8) {
         std::wstring w = utf8_to_utf16(utf8);
-        SetDlgItemText(id, w.c_str());
+        SetDlgItemText(m_hwnd, id, w.c_str());
     }
 
     pfc::string8 get_text(int id) {
         wchar_t buf[8192] = {0};
-        int len = static_cast<int>(GetDlgItemText(id, buf, 8191));
+        int len = static_cast<int>(GetDlgItemText(m_hwnd, id, buf, 8191));
         std::string s = utf16_to_utf8(buf, len);
         return pfc::string8(s.c_str());
     }
 
     int combo_sel(int id) {
-        LRESULT r = SendDlgItemMessage(id, CB_GETCURSEL, 0, 0);
+        LRESULT r = SendDlgItemMessage(m_hwnd, id, CB_GETCURSEL, 0, 0);
         return r < 0 ? 0 : static_cast<int>(r);
     }
 
     void combo_set(int id, int index) {
-        SendDlgItemMessage(id, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+        SendDlgItemMessage(m_hwnd, id, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
     }
 
     void combo_add(int id, const wchar_t* text) {
-        SendDlgItemMessage(id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+        SendDlgItemMessage(m_hwnd, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     }
 
     bool has_changed() {
@@ -458,13 +508,13 @@ private:
         if (get_text(IDC_EDIT_SEEDID) != cfg_seed_song.get()) return true;
         if (combo_sel(IDC_COMBO_SEED) != cfg_seed_mode.get()) return true;
         if (combo_sel(IDC_COMBO_LEVEL) != cfg_level.get()) return true;
-        if (static_cast<int64_t>(GetDlgItemInt(IDC_EDIT_COUNT, nullptr, FALSE)) != cfg_count.get()) return true;
-        if ((IsDlgButtonChecked(IDC_CHECK_NEW) == BST_CHECKED) != (cfg_newlist.get() != 0)) return true;
+        if (static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE)) != cfg_count.get()) return true;
+        if ((IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) != (cfg_newlist.get() != 0)) return true;
         return false;
     }
 };
 
-class netease_prefs_page : public preferences_page_impl<netease_prefs> {
+class netease_prefs_page : public preferences_page_v3 {
 public:
     const char* get_name() override { return "网易云音乐"; }
 
@@ -473,6 +523,11 @@ public:
     }
 
     GUID get_parent_guid() override { return preferences_page::guid_tools; }
+
+    preferences_page_instance::ptr instantiate(fb2k::hwnd_t parent,
+                                               preferences_page_callback::ptr callback) override {
+        return new service_impl_t<netease_prefs>(parent, callback);
+    }
 };
 
 static preferences_page_factory_t<netease_prefs_page> g_prefs_factory;

@@ -89,18 +89,15 @@
   <ItemGroup>
     <ResourceCompile Include="src\foo_netease.rc" />
   </ItemGroup>
-  <!-- 和官方 foo_sample 一致：pfc / SDK / helpers / 组件入口都走 SDK 自带工程，
-       既拿到 foobar2000_get_interface 与 core_api::*，也拿到 service_factory、
-       cfg_var、console 等 SDK 实现，省得手工挑 .cpp 漏符号 -->
+  <!-- 只依赖 SDK 自带的 pfc / SDK / 组件入口三个工程。
+       不引用 helpers：它的头文件要 ATL+WTL，而官方 SDK 不带 WTL，
+       设置页已经改成纯 Win32 对话框，不需要了 -->
   <ItemGroup>
     <ProjectReference Include="..\..\pfc\pfc.vcxproj">
       <Project>{EBFFFB4E-261D-44D3-B89C-957B31A0BF9C}</Project>
     </ProjectReference>
     <ProjectReference Include="..\SDK\foobar2000_SDK.vcxproj">
       <Project>{E8091321-D79D-4575-86EF-064EA1A4A20D}</Project>
-    </ProjectReference>
-    <ProjectReference Include="..\helpers\foobar2000_sdk_helpers.vcxproj">
-      <Project>{EE47764E-A202-4F85-A767-ABDAB4AFF35F}</Project>
     </ProjectReference>
     <ProjectReference Include="..\foobar2000_component_client\foobar2000_component_client.vcxproj">
       <Project>{71AD2674-065B-48F5-B8B0-E1F9D3892081}</Project>
