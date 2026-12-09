@@ -97,6 +97,17 @@ static std::string make_temp_path() {
     return utf16_to_utf8(path.c_str(), static_cast<int>(path.size()));
 }
 
+// 判断某个路径是不是我们自己生成的临时播放列表（foo_netease_*.m3u / *.m3u8）。
+// 用来识别「加载器没把它当播放列表、而是当成一个媒体文件返回」的情况。
+static bool looks_like_our_playlist(const char* path) {
+    if (!path) return false;
+    if (!strstr(path, "foo_netease_")) return false;
+    size_t n = strlen(path);
+    if (n >= 4 && _stricmp(path + n - 4, ".m3u") == 0) return true;
+    if (n >= 5 && _stricmp(path + n - 5, ".m3u8") == 0) return true;
+    return false;
+}
+
 static void write_text_file(const std::string& path, const std::string& text, abort_callback& abort) {
     file::ptr f;
     filesystem::g_open_write_new(f, path.c_str(), abort);
@@ -258,6 +269,17 @@ public:
                 playlist_loader::g_path_to_handles_simple(m_path.c_str(), handles, aborter);
             } catch (const std::exception& e) {
                 console::printf("foo_netease: 解析播放列表失败（%s），改用直链直接建条目", e.what());
+            }
+
+            // g_path_to_handles_simple 在「这文件不是播放列表」时不会抛异常，而是退化成
+            // 把文件本身当成一个媒体条目返回 —— 播放列表里就会出现一个打不开的
+            // 「xxx.m3u（不支持的文件格式）」。检测到这种结果就把整批丢掉走兜底。
+            for (t_size i = 0; i < handles.get_count(); ++i) {
+                if (looks_like_our_playlist(handles[i]->get_path())) {
+                    console::printf("foo_netease: 加载器没把 m3u 当播放列表解析，改用直链直接建条目");
+                    handles.remove_all();
+                    break;
+                }
             }
 
             // 兜底：直接拿直链建 handle，完全不做格式探测。
