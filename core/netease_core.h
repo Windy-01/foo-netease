@@ -1,0 +1,66 @@
+// netease_core.h —— 网易云接口核心（纯 Win32：WinHTTP + BCrypt）
+//
+// 刻意不依赖 foobar2000 SDK，这样这部分代码可以单独用 MinGW/MSVC 编译和跑测试，
+// 组件里只是薄薄一层胶水（菜单、设置页、写播放列表）。
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ncm {
+
+struct Song {
+    std::string id;           // 歌曲 id（十进制字符串，接口里可能是数字也可能是字符串）
+    std::string title;
+    std::string artist;
+    std::string album;
+    int duration_sec = 0;     // 秒
+    int fee = 0;              // 0 免费 / 1 VIP / 4 付费专辑 / 8 低音质免费
+};
+
+// ---- 底层 ----
+
+// 把 cookie 设置整理成请求头要用的形式：只填了 MUSIC_U 值也能用
+std::string normalize_cookie(const std::string& raw);
+
+// application/x-www-form-urlencoded 的百分号转义（UTF-8 逐字节）
+std::string url_escape(const std::string& s);
+
+// eapi 签名：AES-128-ECB(PKCS7) 后转大写十六进制
+std::string eapi_params(const std::string& path, const std::string& body_json);
+
+// 底层 POST，body 已经是 urlencoded 形式；失败返回空串并写 err
+std::string http_post(const std::string& url, const std::string& form_body,
+                      const std::string& cookie, std::string* err);
+
+// eapi 调用，返回响应 JSON 原文
+std::string eapi_call(const std::string& path, const std::string& body_json,
+                      const std::string& cookie, std::string* err);
+
+// ---- 业务 ----
+
+// 每日推荐：/api/v3/discovery/recommend/songs
+bool fetch_daily(const std::string& cookie, int limit, std::vector<Song>& out, std::string* err);
+
+// 心动模式：/api/playmode/intelligence/list（需要种子 songId + 一个真实歌单 id）
+bool fetch_intelligence(const std::string& cookie, const std::string& seed_song_id,
+                        const std::string& playlist_id, std::vector<Song>& out, std::string* err);
+
+// 按「歌名 + 歌手」搜一个 songId（用于「以当前播放歌曲为种子」）
+bool search_song_id(const std::string& cookie, const std::string& title,
+                    const std::string& artist, std::string& out_id, std::string* err);
+
+// 取播放直链；返回 id -> url（拿不到的不会出现在结果里）
+bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
+                const std::string& level, std::map<std::string, std::string>& out, std::string* err);
+
+// 生成 m3u8 内容（只有拿到直链的才会写进去）
+std::string build_m3u8(const std::vector<Song>& songs,
+                       const std::map<std::string, std::string>& urls);
+
+// 音质档位名 → 接口的 level 参数
+std::string level_name(int index);  // 0 standard / 1 higher / 2 exhigh / 3 lossless
+
+}  // namespace ncm

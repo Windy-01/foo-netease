@@ -1,0 +1,27 @@
+// foo_netease.rc —— 设置页对话框
+// 这里刻意只放 ASCII 文案，中文全部在 OnInitDialog 里用 SetDlgItemText 设置，
+// 免得 .rc 的中文编码在不同 rc.exe / 代码页下出问题。
+#include "winres.h"
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDD_PREFS DIALOGEX 0, 0, 330, 172
+STYLE DS_SETFONT | WS_CHILD
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "MUSIC_U", IDC_STATIC_COOKIE, 10, 8, 300, 9
+    EDITTEXT        IDC_EDIT_COOKIE, 10, 19, 310, 13, ES_AUTOHSCROLL
+    LTEXT           "hint", IDC_STATIC_HINT, 10, 35, 310, 9
+    LTEXT           "Playlist ID", IDC_STATIC_PLAYLIST, 10, 52, 150, 9
+    EDITTEXT        IDC_EDIT_PLAYLIST, 10, 63, 150, 13, ES_AUTOHSCROLL
+    LTEXT           "Seed source", IDC_STATIC_SEED, 10, 82, 150, 9
+    COMBOBOX        IDC_COMBO_SEED, 10, 93, 150, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Seed song ID", IDC_STATIC_SEEDID, 175, 82, 145, 9
+    EDITTEXT        IDC_EDIT_SEEDID, 175, 93, 145, 13, ES_AUTOHSCROLL
+    LTEXT           "Count", IDC_STATIC_COUNT, 10, 114, 60, 9
+    EDITTEXT        IDC_EDIT_COUNT, 10, 125, 60, 13, ES_NUMBER
+    LTEXT           "Level", IDC_STATIC_LEVEL, 85, 114, 60, 9
+    COMBOBOX        IDC_COMBO_LEVEL, 85, 125, 110, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "New playlist", IDC_CHECK_NEW, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 148, 300, 10
+END

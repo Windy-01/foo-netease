@@ -1,0 +1,233 @@
+name: Build
+
+# 触发方式：
+#   1. push 到 main/master          → 编译 + 上传 artifact
+#   2. push 形如 v1.0 的 tag        → 额外创建 Release 并附上 .fb2k-component
+#   3. 手动 Run workflow            → 可指定 SDK 版本
+#   4. Pull Request                 → 只编译，不发布
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_version:
+        description: 'foobar2000 SDK 版本（形如 2026-12-03，见 foobar2000.org/SDK）'
+        required: true
+        default: '2026-12-03'
+
+permissions:
+  contents: write # tag 推送时需要创建 Release
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # SDK 版本集中在这里改；手动触发时可用 inputs.sdk_version 覆盖
+  SDK_VERSION: ${{ inputs.sdk_version || '2026-12-03' }}
+  SDK_URL_BASE: https://www.foobar2000.org/downloads
+
+jobs:
+  # ───────────────────────────────────────────────────────────────
+  # 核心自检：不依赖 fb2k SDK，用 MSVC 编译 core + tests 并断言签名
+  # 这一步能抓住“编译过了但 AES/MD5 实现不对”这类问题
+  # ───────────────────────────────────────────────────────────────
+  core-test:
+    name: 核心自检（MSVC + 签名断言）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 定位工程目录
+        id: locate
+        shell: pwsh
+        run: |
+          $proj = $null
+          foreach ($c in @('foo_netease.vcxproj', 'foo-netease/foo_netease.vcxproj')) {
+            if (Test-Path -LiteralPath $c) { $proj = (Resolve-Path -LiteralPath $c).Path; break }
+          }
+          if (-not $proj) {
+            $found = Get-ChildItem -Path . -Filter 'foo_netease.vcxproj' -Recurse -File -Depth 2 |
+                     Select-Object -First 1
+            if ($found) { $proj = $found.FullName }
+          }
+          if (-not $proj) { throw '没找到 foo_netease.vcxproj，检查仓库结构' }
+          $dir = Split-Path -Parent $proj
+          "proj_dir=$dir" >> $env:GITHUB_OUTPUT
+          Write-Host "工程目录：$dir"
+
+      - name: 准备 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 编译核心测试程序
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          cl /nologo /std:c++17 /EHsc /utf-8 /O2 `
+             core\netease_core.cpp tests\test_core.cpp `
+             /Fe:test_core.exe /link winhttp.lib bcrypt.lib
+          if ($LASTEXITCODE -ne 0) { throw 'cl 编译失败' }
+
+      - name: 运行并断言 eapi 签名
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          # 防止仓库里残留的 cookie.txt 让测试去连网络
+          Remove-Item -LiteralPath 'cookie.txt' -ErrorAction SilentlyContinue
+          $env:NETEASE_COOKIE = ''
+          $out = & .\test_core.exe 2>&1 | Out-String
+          Write-Host $out
+          # 纯函数，输入固定则输出固定：与 Python 参考实现逐字节一致的值
+          $expected = '94783FFDF9D6705736AF2217555658404C51D37F9D5CF041C195C8BC28E88130'
+          if ($out -notmatch [regex]::Escape($expected)) {
+            throw 'eapi 签名与预期不一致：AES-128-ECB 或 MD5 实现有问题'
+          }
+          Write-Host '[OK] eapi 签名断言通过'
+
+  # ───────────────────────────────────────────────────────────────
+  # 正式编译：下载官方 SDK → 把工程放进 SDK 树 → MSBuild → 打包
+  # ───────────────────────────────────────────────────────────────
+  build:
+    name: 编译组件（x64）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 定位工程目录
+        id: locate
+        shell: pwsh
+        run: |
+          $proj = $null
+          foreach ($c in @('foo_netease.vcxproj', 'foo-netease/foo_netease.vcxproj')) {
+            if (Test-Path -LiteralPath $c) { $proj = (Resolve-Path -LiteralPath $c).Path; break }
+          }
+          if (-not $proj) {
+            $found = Get-ChildItem -Path . -Filter 'foo_netease.vcxproj' -Recurse -File -Depth 2 |
+                     Select-Object -First 1
+            if ($found) { $proj = $found.FullName }
+          }
+          if (-not $proj) { throw '没找到 foo_netease.vcxproj，检查仓库结构' }
+          $dir = Split-Path -Parent $proj
+          "proj_dir=$dir" >> $env:GITHUB_OUTPUT
+          Write-Host "工程目录：$dir"
+
+      - name: 下载并解压 foobar2000 SDK
+        shell: pwsh
+        run: |
+          $url     = "$env:SDK_URL_BASE/SDK-$env:SDK_VERSION.7z"
+          $archive = Join-Path $env:RUNNER_TEMP 'sdk.7z'
+          $dest    = Join-Path $env:RUNNER_TEMP 'fb2k-sdk'
+
+          Write-Host "下载 $url"
+          Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+          Write-Host ("下载完成：{0:N0} 字节" -f (Get-Item $archive).Length)
+
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (-not (Test-Path -LiteralPath $sevenZip)) {
+            $sevenZip = Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe'
+          }
+          if (-not (Test-Path -LiteralPath $sevenZip)) {
+            $cmd = Get-Command 7z -ErrorAction SilentlyContinue
+            if ($cmd) { $sevenZip = $cmd.Source }
+          }
+          if (-not (Test-Path -LiteralPath $sevenZip)) { throw 'runner 上没有 7-Zip' }
+          Write-Host "7-Zip: $sevenZip"
+          & $sevenZip x $archive "-o$dest" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '解压 SDK 失败' }
+
+          if (-not (Test-Path -LiteralPath "$dest\foobar2000\SDK\foobar2000.h")) {
+            throw "SDK 解压后结构不符预期：$dest"
+          }
+          "sdk_dir=$dest" >> $env:GITHUB_ENV
+
+      - name: 把工程放进 SDK 树
+        shell: pwsh
+        env:
+          PROJ_DIR: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          # vcxproj 里用的是相对路径（..\SDK、..\..\pfc、..\shared\shared-x64.lib），
+          # 所以工程必须落在 <sdk>\foobar2000\foo_netease\ 这一层
+          $dest = Join-Path $env:sdk_dir 'foobar2000\foo_netease'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+
+          $skip = @('.git', '.github', 'x64', 'Debug', 'Release', 'dist', '.vs')
+          Get-ChildItem -LiteralPath $env:PROJ_DIR -Force |
+            Where-Object { $skip -notcontains $_.Name } |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force }
+
+          if (-not (Test-Path -LiteralPath "$dest\foo_netease.vcxproj")) {
+            throw '工程文件没拷进去'
+          }
+          "proj_copy=$dest" >> $env:GITHUB_ENV
+          Get-ChildItem -LiteralPath $dest | Select-Object -ExpandProperty Name
+
+      - name: 准备 MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: 编译 Release x64
+        shell: pwsh
+        run: |
+          msbuild "$env:proj_copy\foo_netease.vcxproj" `
+            /m /nologo /v:minimal `
+            /p:Configuration=Release /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { throw '编译失败' }
+
+      - name: 打包 .fb2k-component
+        id: pack
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path "$env:proj_copy\x64" -Filter 'foo_netease.dll' -Recurse -File `
+                               -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dll) { throw '没找到编译产物 foo_netease.dll' }
+          Write-Host "DLL: $($dll.FullName)  $($dll.Length) 字节"
+
+          $m   = [regex]::Match((Get-Content -LiteralPath "$env:proj_copy\src\foo_netease.cpp" -Raw),
+                                'DECLARE_COMPONENT_VERSION\s*\(\s*"[^"]*"\s*,\s*"([^"]+)"')
+          $ver = if ($m.Success) { $m.Groups[1].Value } else { '0.0' }
+          Write-Host "组件版本：$ver"
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $dist 'foo_netease.dll') -Force
+
+          # .fb2k-component 本质就是根目录含 dll 的 zip，双击即装。
+          # 注意 Compress-Archive 只认 .zip 扩展名，所以先打 zip 再改名。
+          $pkg = "foo_netease_${ver}_x64.fb2k-component"
+          $zip = Join-Path $dist 'foo_netease_pkg.zip'
+          Compress-Archive -Path (Join-Path $dist 'foo_netease.dll') -DestinationPath $zip -Force
+          Move-Item -LiteralPath $zip -Destination (Join-Path $dist $pkg) -Force
+
+          "version=$ver"        >> $env:GITHUB_OUTPUT
+          "package=$pkg"        >> $env:GITHUB_OUTPUT
+          Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foo_netease-${{ steps.pack.outputs.version }}-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 发布到 Release（tag 推送时）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PKG: dist/${{ steps.pack.outputs.package }}
+          VER: ${{ steps.pack.outputs.version }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "foo_netease $env:VER" `
+              --notes "自动构建产物。装法：把 .fb2k-component 拖进 foobar2000，或解压后把 dll 放进 profile\user-components-x64\foo_netease\。"
+            if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+          }
+          gh release upload $env:TAG $env:PKG --clobber
+          if ($LASTEXITCODE -ne 0) { throw '上传 Release 附件失败' }
+          Write-Host "已发布 $env:TAG / $env:PKG"
