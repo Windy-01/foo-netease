@@ -43,9 +43,9 @@ std::string eapi_params(const std::string& path, const std::string& body_json);
 std::string http_post(const std::string& url, const std::string& form_body,
                       const std::string& cookie, std::string* err);
 
-// eapi 调用，返回响应 JSON 原文
+// eapi 调用，返回响应 JSON 原文。query 只拼在 URL 上，不参与签名。
 std::string eapi_call(const std::string& path, const std::string& body_json,
-                      const std::string& cookie, std::string* err);
+                      const std::string& cookie, std::string* err, const char* query = nullptr);
 
 // ---- 业务 ----
 
@@ -70,6 +70,11 @@ bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
 
 // 二进制安全的 GET（取封面图用）。失败返回 false 并写 err
 bool http_get(const std::string& url, std::string& out, std::string* err);
+
+// 取歌词。out_lrc 是 LRC 文本（带 [mm:ss.xx] 时间轴，多行）。
+// 纯音乐 / 无版权 / 未登录都可能拿不到，返回 false 并写 err。
+bool fetch_lyric(const std::string& cookie, const std::string& song_id,
+                 std::string& out_lrc, std::string* err);
 
 // 生成 m3u8 内容（只有拿到直链的才会写进去）
 std::string build_m3u8(const std::vector<Song>& songs,

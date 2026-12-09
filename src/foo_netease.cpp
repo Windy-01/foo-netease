@@ -43,7 +43,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.4",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.5",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -59,6 +59,7 @@ static constexpr GUID guid_cfg_count = {0x3e7d0f84, 0x9c15, 0x4a2b, {0x95, 0x3a,
 static constexpr GUID guid_cfg_level = {0xc60b2e57, 0x4a83, 0x4d19, {0x8f, 0x2d, 0x51, 0xa7, 0x33, 0xc8, 0x96, 0x0b}};
 static constexpr GUID guid_cfg_newlist = {0x18f5a3c9, 0x2d70, 0x4e64, {0xb7, 0x91, 0x0a, 0x4c, 0x62, 0xd5, 0x38, 0xfe}};
 static constexpr GUID guid_cfg_track_db = {0x6a1d47e2, 0x0b93, 0x4c58, {0x9e, 0x72, 0x3a, 0xd6, 0x15, 0x8f, 0xc0, 0x47}};
+static constexpr GUID guid_cfg_lyrics = {0xb7e3f019, 0x2c58, 0x4d6a, {0x8f, 0x13, 0x5b, 0x90, 0x2e, 0xc4, 0x71, 0xa6}};
 
 static cfg_string cfg_cookie(guid_cfg_cookie, "");
 static cfg_string cfg_playlist(guid_cfg_playlist, "");
@@ -67,6 +68,7 @@ static cfg_string cfg_seed_song(guid_cfg_seed_song, "");
 static cfg_int cfg_count(guid_cfg_count, 30);
 static cfg_int cfg_level(guid_cfg_level, 2);           // 0 standard 1 higher 2 exhigh 3 lossless
 static cfg_int cfg_newlist(guid_cfg_newlist, 0);       // 0 追加到当前列表 1 新建列表
+static cfg_int cfg_lyrics(guid_cfg_lyrics, 1);         // 1 添加时顺便下载歌词
 
 // ---------------------------------------------------------------- 小工具
 static std::string utf16_to_utf8(const wchar_t* w, int len) {
@@ -100,8 +102,9 @@ static cfg_string cfg_track_db(guid_cfg_track_db, "");
 
 struct TrackRec {
     std::string id, url, title, artist, album, cover, codec;
-    int duration = 0;   // 秒
-    int bitrate = 0;    // bps
+    std::string lyrics;   // LRC 文本（带时间轴），可能为空
+    int duration = 0;     // 秒
+    int bitrate = 0;      // bps
 };
 
 static std::map<std::string, TrackRec> g_db;              // id -> 记录
@@ -124,6 +127,39 @@ static std::string one_line(const std::string& s) {
     std::string out = s;
     for (char& c : out) {
         if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+    }
+    return out;
+}
+
+// 歌词是多行的，不能像 one_line 那样压平，改成转义：\ -> \\，换行 -> \n，制表 -> \t
+static std::string escape_multiline(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 32);
+    for (char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': break;              // CRLF 的 CR 直接丢掉
+            case '\t': out += "\\t";  break;
+            default:   out.push_back(c);   break;
+        }
+    }
+    return out;
+}
+
+static std::string unescape_multiline(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '\\' || i + 1 >= s.size()) {
+            out.push_back(s[i]);
+            continue;
+        }
+        char n = s[++i];
+        if (n == 'n') out.push_back('\n');
+        else if (n == 't') out.push_back('\t');
+        else if (n == '\\') out.push_back('\\');
+        else { out.push_back('\\'); out.push_back(n); }   // 不认识的转义原样留着
     }
     return out;
 }
@@ -159,29 +195,48 @@ static void db_load() {
             r.bitrate = atoi(f[6].c_str());
             r.codec = f[7];
             r.cover = f[8];
+            if (f.size() > 9) r.lyrics = unescape_multiline(f[9]);
             g_db[r.id] = r;
         }
     });
 }
 
+// 一条记录大概占多少字节（估个近似值就够了，只用来控制配置项大小）
+static size_t rec_bytes(const TrackRec& r) {
+    return r.id.size() + r.url.size() + r.title.size() + r.artist.size() +
+           r.album.size() + r.codec.size() + r.cover.size() + r.lyrics.size() + 32;
+}
+
 // keep 指向本次刚写入的记录：库太大时只淘汰这批以外的旧记录，
 // 不能整个 clear()，否则刚加的也跟着没了。
+// 带歌词之后单条能到几 KB，所以除了条数还要卡总字节数，别把 foobar 配置撑爆。
 static void db_save(const std::vector<TrackRec>* keep = nullptr) {
     db_load();   // 保险：别在还没载入时把配置写成空的
     std::string s;
     {
         std::lock_guard<std::mutex> guard(g_db_lock);
-        if (keep && g_db.size() > 600) {
+
+        const size_t kMaxCount = 600;
+        const size_t kMaxBytes = 1200 * 1024;
+
+        size_t total = 0;
+        for (const auto& kv : g_db) total += rec_bytes(kv.second);
+
+        if (keep && (g_db.size() > kMaxCount || total > kMaxBytes)) {
             std::set<std::string> keepIds;
             for (const auto& r : *keep) keepIds.insert(r.id);
-            for (auto it = g_db.begin(); it != g_db.end() && g_db.size() > 600;) {
-                if (keepIds.find(it->first) == keepIds.end()) {
-                    it = g_db.erase(it);
-                } else {
+            for (auto it = g_db.begin();
+                 it != g_db.end() && (g_db.size() > kMaxCount || total > kMaxBytes);) {
+                if (keepIds.find(it->first) != keepIds.end()) {
                     ++it;
+                    continue;
                 }
+                size_t n = rec_bytes(it->second);
+                total = (total > n) ? total - n : 0;
+                it = g_db.erase(it);
             }
         }
+
         s.reserve(g_db.size() * 160);
         for (const auto& kv : g_db) {
             const TrackRec& r = kv.second;
@@ -193,7 +248,8 @@ static void db_save(const std::vector<TrackRec>* keep = nullptr) {
             s += std::to_string(r.duration); s += '\t';
             s += std::to_string(r.bitrate);  s += '\t';
             s += one_line(r.codec);   s += '\t';
-            s += one_line(r.cover);   s += '\n';
+            s += one_line(r.cover);   s += '\t';
+            s += escape_multiline(r.lyrics); s += '\n';
         }
     }
     cfg_track_db = s.c_str();
@@ -224,6 +280,9 @@ static void fill_info(const TrackRec& r, file_info& info) {
     if (r.duration > 0) info.set_length(static_cast<double>(r.duration));
     if (r.bitrate > 0) info.info_set_bitrate(r.bitrate / 1000);
     if (!r.codec.empty()) info.info_set("codec", r.codec.c_str());
+    // 歌词走标准标签名 LYRICS：属性页能直接看到，
+    // foo_uie_lyrics3 / ESLyric 之类也会读 %LYRICS% 并按时间轴同步
+    if (!r.lyrics.empty()) info.meta_set("LYRICS", r.lyrics.c_str());
 }
 
 // 网易云图床支持 ?param=WxH 缩放，没必要拉原图
@@ -588,6 +647,22 @@ public:
                 if (it == urls.end() || it->second.url.empty()) continue;
                 m_songs.push_back(s);
             }
+
+            // 歌词：一首一个请求，30 首大概十几秒。拿不到就当没有，不影响整批。
+            if (cfg_lyrics.get() != 0 && !m_songs.empty()) {
+                m_lyrics.clear();
+                for (size_t i = 0; i < m_songs.size(); ++i) {
+                    abort.check();
+                    status.set_item("下载歌词…");
+                    status.set_progress(60 + static_cast<t_size>(i * 38 / m_songs.size()), 100);
+                    std::string lrc, e4;
+                    if (ncm::fetch_lyric(m_cookie, m_songs[i].id, lrc, &e4) && !lrc.empty()) {
+                        if (lrc.size() > 16000) lrc.resize(16000);   // 个别歌词会带多版本，砍一下
+                        m_lyrics[m_songs[i].id] = lrc;
+                    }
+                }
+            }
+
             status.set_progress(100, 100);
         } catch (const exception_aborted&) {
             throw;
@@ -625,6 +700,8 @@ public:
                 r.duration = s.duration_sec;
                 r.bitrate = it->second.bitrate;
                 r.codec = it->second.type;
+                auto ly = m_lyrics.find(s.id);
+                if (ly != m_lyrics.end()) r.lyrics = ly->second;
                 db_put(r);
 
                 metadb_handle_ptr h = mdb->handle_create(make_track_path(s.id).c_str(), 0);
@@ -678,16 +755,75 @@ private:
     std::string m_error;
     pfc::string8 m_title;
     pfc::string8 m_artist;
-    std::vector<ncm::Song> m_songs;               // 拿到直链的歌，按播放顺序
-    std::map<std::string, ncm::SongUrl> m_urls;   // 歌曲 id -> 直链 + 码率/格式
+    std::vector<ncm::Song> m_songs;                     // 拿到直链的歌，按播放顺序
+    std::map<std::string, ncm::SongUrl> m_urls;         // 歌曲 id -> 直链 + 码率/格式
+    std::map<std::string, std::string> m_lyrics;        // 歌曲 id -> LRC 文本
     size_t m_total = 0;
     size_t m_ok = 0;
+};
+
+// ---------------------------------------------------------------- 单曲歌词
+// 给「已经在播放列表里的老条目」补歌词用。自动下载只在添加时跑一次，
+// 之前加的条目得靠这个补。
+class lyric_task : public threaded_process_callback {
+public:
+    lyric_task(const char* id, metadb_handle_ptr handle) : m_id(id), m_handle(handle) {}
+
+    void run(threaded_process_status& status, abort_callback& abort) override {
+        try {
+            std::string cookie = ncm::normalize_cookie(cfg_cookie.get().c_str());
+            if (cookie.empty()) {
+                m_error = "还没填 MUSIC_U。\n\n设置 → 工具 → 网易云音乐。";
+                return;
+            }
+            status.set_item("下载歌词…");
+            status.set_progress(30, 100);
+            std::string lrc;
+            if (!ncm::fetch_lyric(cookie, m_id, lrc, &m_error)) return;
+            abort.check();
+            m_lrc = lrc;
+            status.set_progress(100, 100);
+        } catch (const exception_aborted&) {
+            throw;
+        } catch (const std::exception& e) {
+            m_error = e.what();
+        }
+    }
+
+    void on_done(ctx_t, bool aborted) override {
+        if (aborted) return;
+        if (!m_error.empty()) {
+            popup_message::g_show(m_error.c_str(), "网易云音乐");
+            return;
+        }
+        TrackRec r;
+        if (!db_get(m_id, r)) {
+            popup_message::g_show("歌曲库里没有这首歌，重新添加一次每日推荐即可。", "网易云音乐");
+            return;
+        }
+        r.lyrics = m_lrc;
+        db_put(r);
+        db_save();
+
+        // 立刻把带歌词的元信息重新灌进 metadb，属性页马上就能看到
+        metadb_handle_list list;
+        list.add_item(m_handle);
+        std::vector<TrackRec> recs(1, r);
+        apply_metadata(list, recs);
+
+        console::printf("foo_netease: 歌词已保存（%u 字节）", static_cast<unsigned>(m_lrc.size()));
+    }
+
+private:
+    std::string m_id, m_lrc, m_error;
+    metadb_handle_ptr m_handle;
 };
 
 // ---------------------------------------------------------------- 菜单
 static constexpr GUID guid_menu_group = {0xa4f1c8d2, 0x3b60, 0x4e57, {0x8c, 0x19, 0x7e, 0x25, 0xb4, 0x60, 0xda, 0x13}};
 static constexpr GUID guid_cmd_daily = {0x5d2e7b41, 0xc804, 0x4a93, {0x9f, 0x36, 0x12, 0x8b, 0x70, 0xe5, 0x4c, 0xa7}};
 static constexpr GUID guid_cmd_intel = {0x8b3f0e96, 0x7a25, 0x4d18, {0xb1, 0x48, 0x63, 0xd0, 0x9a, 0x27, 0x5e, 0xc2}};
+static constexpr GUID guid_cmd_lyric = {0x3f9a72c5, 0x61d8, 0x4e0b, {0x9c, 0x27, 0x84, 0x5a, 0xd3, 0x16, 0x0f, 0xb9}};
 
 static mainmenu_group_popup_factory g_menu_group(guid_menu_group, mainmenu_groups::file_add,
                                                  mainmenu_commands::sort_priority_dontcare,
@@ -695,7 +831,7 @@ static mainmenu_group_popup_factory g_menu_group(guid_menu_group, mainmenu_group
 
 class netease_menu : public mainmenu_commands {
 public:
-    enum { cmd_daily = 0, cmd_intel, cmd_total };
+    enum { cmd_daily = 0, cmd_intel, cmd_lyric, cmd_total };
 
     t_uint32 get_command_count() override { return cmd_total; }
 
@@ -703,6 +839,7 @@ public:
         switch (index) {
             case cmd_daily: return guid_cmd_daily;
             case cmd_intel: return guid_cmd_intel;
+            case cmd_lyric: return guid_cmd_lyric;
             default: uBugCheck();
         }
     }
@@ -711,6 +848,7 @@ public:
         switch (index) {
             case cmd_daily: out = "添加每日推荐"; break;
             case cmd_intel: out = "添加心动模式"; break;
+            case cmd_lyric: out = "下载当前歌曲歌词"; break;
             default: uBugCheck();
         }
     }
@@ -723,6 +861,9 @@ public:
             case cmd_intel:
                 out = "以当前播放歌曲（或设置里的种子）生成心动模式队列";
                 return true;
+            case cmd_lyric:
+                out = "给正在播放的网易云条目补下载歌词，存进它的元信息（LYRICS）";
+                return true;
             default:
                 return false;
         }
@@ -731,6 +872,11 @@ public:
     GUID get_parent() override { return guid_menu_group; }
 
     void execute(t_uint32 index, service_ptr_t<service_base>) override {
+        if (index == cmd_lyric) {
+            run_lyric();
+            return;
+        }
+
         pfc::string8 title, artist;
         grab_now_playing(title, artist);
 
@@ -742,6 +888,24 @@ public:
             task, threaded_process::flag_show_progress | threaded_process::flag_show_item,
             core_api::get_main_window(),
             index == cmd_daily ? "正在拉取每日推荐…" : "正在拉取心动模式…");
+    }
+
+private:
+    static void run_lyric() {
+        metadb_handle_ptr track;
+        static_api_ptr_t<playback_control> pc;
+        if (!pc->get_now_playing(track)) {
+            popup_message::g_show("当前没有在播放的歌曲。", "网易云音乐");
+            return;
+        }
+        std::string id;
+        if (!parse_track_path(track->get_path(), id)) {
+            popup_message::g_show("当前播放的不是网易云条目。", "网易云音乐");
+            return;
+        }
+        service_ptr_t<lyric_task> task = new service_impl_t<lyric_task>(id.c_str(), track);
+        threaded_process::g_run_modeless(task, threaded_process::flag_show_progress | threaded_process::flag_show_item,
+                                         core_api::get_main_window(), "正在下载歌词…");
     }
 };
 
@@ -780,6 +944,7 @@ public:
         cfg_count = static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE));
         if (cfg_count.get() <= 0) cfg_count = 30;
         cfg_newlist = (IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) ? 1 : 0;
+        cfg_lyrics = (IsDlgButtonChecked(m_hwnd, IDC_CHECK_LYRICS) == BST_CHECKED) ? 1 : 0;
         m_callback->on_state_changed();
     }
 
@@ -791,6 +956,7 @@ public:
         combo_set(IDC_COMBO_SEED, 0);
         combo_set(IDC_COMBO_LEVEL, 2);
         CheckDlgButton(m_hwnd, IDC_CHECK_NEW, BST_UNCHECKED);
+        CheckDlgButton(m_hwnd, IDC_CHECK_LYRICS, BST_UNCHECKED);
         m_callback->on_state_changed();
     }
 
@@ -852,6 +1018,7 @@ private:
         SetDlgItemText(m_hwnd, IDC_STATIC_COUNT, L"每日推荐数量");
         SetDlgItemText(m_hwnd, IDC_STATIC_LEVEL, L"音质");
         SetDlgItemText(m_hwnd, IDC_CHECK_NEW, L"新建播放列表（不勾选则追加到当前列表）");
+        SetDlgItemText(m_hwnd, IDC_CHECK_LYRICS, L"添加时顺便下载歌词（存进 LYRICS 标签）");
 
         set_text(IDC_EDIT_COOKIE, cfg_cookie.get().c_str());
         set_text(IDC_EDIT_PLAYLIST, cfg_playlist.get().c_str());
@@ -870,6 +1037,7 @@ private:
         combo_set(IDC_COMBO_LEVEL, static_cast<int>(cfg_level.get()));
 
         CheckDlgButton(m_hwnd, IDC_CHECK_NEW, cfg_newlist.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(m_hwnd, IDC_CHECK_LYRICS, cfg_lyrics.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
 
         // 模板尺寸和面板不一致时先按客户区排一次（之后由 WM_SIZE 接管）
         RECT rc;
@@ -921,6 +1089,7 @@ private:
         place(IDC_COMBO_LEVEL, 75, 129, 110, 100);
 
         place(IDC_CHECK_NEW, M, 152, fullW, 10);
+        place(IDC_CHECK_LYRICS, M, 166, fullW, 10);
     }
 
     void on_command(int id, int code) {
@@ -936,6 +1105,7 @@ private:
                 if (code == CBN_SELCHANGE) m_callback->on_state_changed();
                 break;
             case IDC_CHECK_NEW:
+            case IDC_CHECK_LYRICS:
                 if (code == BN_CLICKED) m_callback->on_state_changed();
                 break;
             default:
@@ -976,6 +1146,7 @@ private:
         if (combo_sel(IDC_COMBO_LEVEL) != cfg_level.get()) return true;
         if (static_cast<int64_t>(GetDlgItemInt(m_hwnd, IDC_EDIT_COUNT, nullptr, FALSE)) != cfg_count.get()) return true;
         if ((IsDlgButtonChecked(m_hwnd, IDC_CHECK_NEW) == BST_CHECKED) != (cfg_newlist.get() != 0)) return true;
+        if ((IsDlgButtonChecked(m_hwnd, IDC_CHECK_LYRICS) == BST_CHECKED) != (cfg_lyrics.get() != 0)) return true;
         return false;
     }
 };

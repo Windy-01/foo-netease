@@ -389,14 +389,20 @@ bool http_get(const std::string& url, std::string& out, std::string* err) {
 }
 
 std::string eapi_call(const std::string& path, const std::string& body_json,
-                      const std::string& cookie, std::string* err) {
+                      const std::string& cookie, std::string* err, const char* query) {
     std::string params = eapi_params(path, body_json);
     if (params.empty()) {
         if (err && err->empty()) *err = "eapi 签名失败";
         return std::string();
     }
     std::string form = "params=" + params;
-    return http_post(std::string(kEapiBase) + path, form, cookie, err);
+    // query 只拼在 URL 上，不参与签名（签名用的是纯路由 path）
+    std::string url = std::string(kEapiBase) + path;
+    if (query && *query) {
+        url += '?';
+        url += query;
+    }
+    return http_post(url, form, cookie, err);
 }
 
 bool fetch_daily(const std::string& cookie, int limit, std::vector<Song>& out, std::string* err) {
@@ -554,6 +560,42 @@ bool fetch_urls(const std::string& cookie, const std::vector<std::string>& ids,
     if (!fetch_urls(cookie, ids, level, tmp, err)) return false;
     out.clear();
     for (const auto& kv : tmp) out[kv.first] = kv.second.url;
+    return true;
+}
+
+bool fetch_lyric(const std::string& cookie, const std::string& song_id,
+                 std::string& out_lrc, std::string* err) {
+    out_lrc.clear();
+    if (song_id.empty()) {
+        if (err) *err = "歌曲 id 为空";
+        return false;
+    }
+    // id 一般是纯数字，按数字塞进 JSON；万一不是就退回字符串，别拼出非法 JSON
+    bool numeric = song_id.find_first_not_of("0123456789") == std::string::npos;
+    std::string id_json = numeric ? song_id : ("\"" + json_escape(song_id) + "\"");
+
+    std::string body = "{\"id\":" + id_json + ",\"lv\":-1,\"kv\":-1,\"tv\":-1,\"csrf_token\":\"\"}";
+    // 歌词接口的 lv/kv/tv 习惯走 query，body 里也带一份，两边都照顾到
+    std::string resp = eapi_call("/api/song/lyric", body, cookie, err, "lv=-1&kv=-1&tv=-1");
+    if (resp.empty()) {
+        if (err && err->empty()) *err = "歌词响应为空";
+        return false;
+    }
+    nj::Value root;
+    std::string perr;
+    if (!nj::parse(resp, root, &perr)) {
+        if (err) *err = "歌词 JSON 解析失败：" + perr;
+        return false;
+    }
+    const nj::Value* lrc = root.find("lrc");
+    if (lrc) out_lrc = lrc->get_str("lyric");
+
+    // 纯音乐会返回 "nolyric"，无版权 / 未登录时给空串
+    if (out_lrc.empty() || out_lrc.find_first_not_of(" \r\n\t") == std::string::npos) {
+        out_lrc.clear();
+        if (err && err->empty()) *err = "这首歌没有歌词（纯音乐或无版权）";
+        return false;
+    }
     return true;
 }
 
