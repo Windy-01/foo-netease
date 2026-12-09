@@ -43,7 +43,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.2",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.3",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -286,6 +286,72 @@ static std::string refresh_url(const std::string& id) {
     return it->second.url;
 }
 
+// 包一层解码器。真正解码交给 fb2k 自带的 http 输入，但「这条曲目是什么」必须由
+// 我们回答：直接把 http decoder 交出去的话，它的 get_info() 返回的是临时流文件里
+// （通常是空）的标签，fb2k 拿它把 metadb 覆盖掉 —— 表现就是一按播放标题/歌手全没了，
+// 属性页里也跟着空。同理 get_dynamic_info_track() 会回报流里的空信息，也要挡掉。
+class netease_decoder : public input_decoder_v5 {
+public:
+    netease_decoder(input_decoder::ptr inner, const TrackRec& r) : m_inner(inner) { fill_info(r, m_info); }
+
+    // ---- input_info_reader：元信息一律用我们的 ----
+    t_uint32 get_subsong_count() override { return 1; }
+    t_uint32 get_subsong(t_uint32) override { return 0; }
+
+    void get_info(t_uint32, file_info& out, abort_callback& abort) override {
+        abort.check();
+        out.copy(m_info);
+    }
+
+    t_filestats get_file_stats(abort_callback&) override { return foobar2000_io::filestats_invalid; }
+
+    // ---- input_decoder：转发给内层 ----
+    void initialize(t_uint32 subsong, unsigned flags, abort_callback& abort) override {
+        m_inner->initialize(subsong, flags, abort);
+    }
+    bool run(audio_chunk& chunk, abort_callback& abort) override { return m_inner->run(chunk, abort); }
+    void seek(double seconds, abort_callback& abort) override { m_inner->seek(seconds, abort); }
+    bool can_seek() override { return m_inner->can_seek(); }
+    void on_idle(abort_callback& abort) override { m_inner->on_idle(abort); }
+
+    // 关键：一律说「没有动态信息」，别让流里的东西改写显示
+    bool get_dynamic_info(file_info&, double&) override { return false; }
+    bool get_dynamic_info_track(file_info&, double&) override { return false; }
+    void poll_live_info(pfc::list_base_t<input_live_info_t>& ret, abort_callback&) override { ret.remove_all(); }
+
+    // ---- 可选接口：内层支持就转发 ----
+    bool run_raw(audio_chunk& chunk, mem_block_container& raw, abort_callback& abort) override {
+        service_ptr_t<input_decoder_v2> v2;
+        if (!m_inner->service_query_t(v2)) throw pfc::exception_not_implemented();
+        return v2->run_raw(chunk, raw, abort);
+    }
+
+    void set_logger(event_logger::ptr logger) override {
+        service_ptr_t<input_decoder_v2> v2;
+        if (m_inner->service_query_t(v2)) v2->set_logger(logger);
+    }
+
+    void set_pause(bool paused) override {
+        service_ptr_t<input_decoder_v3> v3;
+        if (m_inner->service_query_t(v3)) v3->set_pause(paused);
+    }
+
+    bool flush_on_pause() override {
+        service_ptr_t<input_decoder_v3> v3;
+        return m_inner->service_query_t(v3) && v3->flush_on_pause();
+    }
+
+    size_t extended_param(const GUID& type, size_t arg1, void* arg2, size_t arg2size) override {
+        service_ptr_t<input_decoder_v4> v4;
+        if (!m_inner->service_query_t(v4)) return 0;
+        return v4->extended_param(type, arg1, arg2, arg2size);
+    }
+
+private:
+    input_decoder::ptr m_inner;
+    file_info_impl m_info;
+};
+
 class netease_input : public input_entry {
 public:
     bool is_our_content_type(const char*) override { return false; }
@@ -300,19 +366,21 @@ public:
         TrackRec r;
         if (!lookup(path, r)) throw exception_io_not_found();
 
+        service_ptr_t<input_decoder> inner;
         try {
-            input_entry::g_open_for_decoding(out, nullptr, r.url.c_str(), abort, true);
-            return;
+            // from_redirect = true，否则又会转回我们自己，死循环
+            input_entry::g_open_for_decoding(inner, nullptr, r.url.c_str(), abort, true);
         } catch (const exception_aborted&) {
             throw;
         } catch (...) {
-            // 多半是直链过期了，下面换一条新的再试
+            // 多半是直链过期了，换一条新的再试
+            std::string fresh = refresh_url(r.id);
+            if (fresh.empty()) throw exception_io_not_found();
+            input_entry::g_open_for_decoding(inner, nullptr, fresh.c_str(), abort, true);
         }
 
-        std::string fresh = refresh_url(r.id);
-        if (fresh.empty()) throw exception_io_not_found();
-        // from_redirect = true，否则又会转回我们自己，死循环
-        input_entry::g_open_for_decoding(out, nullptr, fresh.c_str(), abort, true);
+        // 必须包一层：内层解码器的 get_info() 会给回流里的空标签
+        out = new service_impl_t<netease_decoder>(inner, r);
     }
 
     void open_for_info_read(service_ptr_t<input_info_reader>& out, service_ptr_t<file>, const char* path,
