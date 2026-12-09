@@ -43,7 +43,7 @@
 
 using namespace cfg_var_modern;
 
-DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.3",
+DECLARE_COMPONENT_VERSION("网易云音乐 每日推荐/心动模式", "1.4",
                           "把网易云每日推荐与心动模式直接拉进 foobar2000 播放列表\n"
                           "作者：你自己\n"
                           "注意：需要自己填 MUSIC_U，且播放直链有时效（几小时）。");
@@ -214,17 +214,10 @@ static void db_put(const TrackRec& r) {
     g_db[r.id] = r;
 }
 
-// 记录 -> fb2k 的 file_info。标题写成「歌手 - 曲名」：播放列表默认显示的就是 %title%，
-// 这样不改列设置也能一眼看出是哪首歌；artist / album 仍然单独保留。
+// 记录 -> fb2k 的 file_info。标题只放歌名：播放列表默认列显示的就是 %title%，
+// 歌手单独放在 artist 里，想要「歌手 - 曲名」可以用列格式 %artist% - %title%。
 static void fill_info(const TrackRec& r, file_info& info) {
-    pfc::string8 title;
-    if (!r.artist.empty()) {
-        title = r.artist.c_str();
-        title += " - ";
-    }
-    title += r.title.c_str();
-    info.meta_set("title", title.get_ptr());
-
+    info.meta_set("title", r.title.c_str());
     if (!r.artist.empty()) info.meta_set("artist", r.artist.c_str());
     if (!r.album.empty()) info.meta_set("album", r.album.c_str());
     if (!r.id.empty()) info.meta_set("netease_id", r.id.c_str());
@@ -457,7 +450,7 @@ public:
 
 static service_factory_single_t<netease_art_extractor> g_art_factory;
 
-// 把元信息灌进 metadb，让播放列表一加进来就显示「歌手 - 曲名」，
+// 把元信息灌进 metadb，让播放列表一加进来就显示歌名，
 // 属性页里立刻有标题 / 艺术家 / 专辑 / 时长 / 码率，不用等 fb2k 异步读一遍。
 // fresh = true：这份信息就是「从文件里读到的」，后面不会被重新读取覆盖掉。
 static void apply_metadata(const metadb_handle_list& handles, const std::vector<TrackRec>& recs) {
@@ -646,7 +639,7 @@ public:
                 return;
             }
 
-            // 把元信息灌进 metadb：播放列表立刻就能显示「歌手 - 曲名」，
+            // 把元信息灌进 metadb：播放列表立刻就能显示歌名，
             // 属性页里有标题 / 艺术家 / 专辑 / 时长 / 码率
             apply_metadata(handles, recs);
 
