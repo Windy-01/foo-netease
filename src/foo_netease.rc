@@ -1,27 +1,32 @@
 // foo_netease.rc —— 设置页对话框
-// 这里刻意只放 ASCII 文案，中文全部在 OnInitDialog 里用 SetDlgItemText 设置，
+// 这里刻意只放 ASCII 文案，中文全部在 on_init 里用 SetDlgItemText 设置，
 // 免得 .rc 的中文编码在不同 rc.exe / 代码页下出问题。
+//
+// 尺寸单位是 DLU，而 DLU 是按字体平均字宽换算的：9pt 雅黑的字宽比 8pt
+// MS Shell Dlg 大一大截，同样 330 DLU 在雅黑下会渲染成近 800px，直接把
+// 参数选项面板撑爆。所以这里用标准的 8pt MS Shell Dlg，模板只取 300 DLU
+// （≈450px，任何版本的面板都放得下）；面板更宽时由代码里的 layout() 拉伸。
 #include "winres.h"
 #include "resource.h"
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_PREFS DIALOGEX 0, 0, 330, 172
+IDD_PREFS DIALOGEX 0, 0, 300, 172
 STYLE DS_SETFONT | WS_CHILD
-FONT 9, "Microsoft YaHei UI", 400, 0, 0x1
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    LTEXT           "MUSIC_U", IDC_STATIC_COOKIE, 10, 8, 300, 9
-    EDITTEXT        IDC_EDIT_COOKIE, 10, 19, 310, 13, ES_AUTOHSCROLL
-    LTEXT           "hint", IDC_STATIC_HINT, 10, 35, 310, 9
-    LTEXT           "Playlist ID", IDC_STATIC_PLAYLIST, 10, 52, 150, 9
-    EDITTEXT        IDC_EDIT_PLAYLIST, 10, 63, 150, 13, ES_AUTOHSCROLL
-    LTEXT           "Seed source", IDC_STATIC_SEED, 10, 82, 150, 9
-    COMBOBOX        IDC_COMBO_SEED, 10, 93, 150, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Seed song ID", IDC_STATIC_SEEDID, 175, 82, 145, 9
-    EDITTEXT        IDC_EDIT_SEEDID, 175, 93, 145, 13, ES_AUTOHSCROLL
-    LTEXT           "Count", IDC_STATIC_COUNT, 10, 114, 60, 9
-    EDITTEXT        IDC_EDIT_COUNT, 10, 125, 60, 13, ES_NUMBER
-    LTEXT           "Level", IDC_STATIC_LEVEL, 85, 114, 60, 9
-    COMBOBOX        IDC_COMBO_LEVEL, 85, 125, 110, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CONTROL         "New playlist", IDC_CHECK_NEW, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 148, 300, 10
+    LTEXT           "MUSIC_U", IDC_STATIC_COOKIE, 10, 8, 280, 9
+    EDITTEXT        IDC_EDIT_COOKIE, 10, 19, 280, 13, ES_AUTOHSCROLL
+    LTEXT           "hint", IDC_STATIC_HINT, 10, 35, 280, 18
+    LTEXT           "Playlist ID", IDC_STATIC_PLAYLIST, 10, 58, 130, 9
+    EDITTEXT        IDC_EDIT_PLAYLIST, 10, 69, 130, 13, ES_AUTOHSCROLL
+    LTEXT           "Seed source", IDC_STATIC_SEED, 10, 88, 130, 9
+    COMBOBOX        IDC_COMBO_SEED, 10, 99, 130, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Seed song ID", IDC_STATIC_SEEDID, 155, 88, 135, 9
+    EDITTEXT        IDC_EDIT_SEEDID, 155, 99, 135, 13, ES_AUTOHSCROLL
+    LTEXT           "Count", IDC_STATIC_COUNT, 10, 118, 55, 9
+    EDITTEXT        IDC_EDIT_COUNT, 10, 129, 55, 13, ES_NUMBER
+    LTEXT           "Level", IDC_STATIC_LEVEL, 75, 118, 55, 9
+    COMBOBOX        IDC_COMBO_LEVEL, 75, 129, 110, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "New playlist", IDC_CHECK_NEW, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 152, 280, 10
 END

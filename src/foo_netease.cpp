@@ -88,7 +88,10 @@ static std::string make_temp_path() {
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t name[128];
-    swprintf_s(name, L"foo_netease_%04u%02u%02u_%02u%02u%02u.m3u8", st.wYear, st.wMonth, st.wDay,
+    // 用 .m3u 而不是 .m3u8：内容是一样的（ASCII 直链 + UTF-8 标题，fb2k 会自动
+    // 判编码），但 .m3u 是所有版本都认的扩展名，免得播放列表加载器把它当媒体文件
+    // 去解码、报「不支持的格式」
+    swprintf_s(name, L"foo_netease_%04u%02u%02u_%02u%02u%02u.m3u", st.wYear, st.wMonth, st.wDay,
                st.wHour, st.wMinute, st.wSecond);
     path += name;
     return utf16_to_utf8(path.c_str(), static_cast<int>(path.size()));
@@ -213,6 +216,17 @@ public:
                 return;
             }
 
+            // 记下「显示名 + 直链」，万一 m3u 那条路走不通（fb2k 报不支持的格式），
+            // on_done 里可以直接拿直链建播放列表条目
+            m_items.clear();
+            m_items.reserve(songs.size());
+            for (const auto& s : songs) {
+                auto it = urls.find(s.id);
+                if (it == urls.end() || it->second.empty()) continue;
+                m_items.emplace_back(s.artist.empty() ? s.title : (s.artist + " - " + s.title),
+                                     it->second);
+            }
+
             status.set_item("写入播放列表文件…");
             status.set_progress(80, 100);
             m_path = make_temp_path();
@@ -238,7 +252,27 @@ public:
         try {
             abort_callback_dummy aborter;
             metadb_handle_list handles;
-            playlist_loader::g_path_to_handles_simple(m_path.c_str(), handles, aborter);
+
+            // 首选：让 fb2k 自己解析 m3u —— 这样能保住 #EXTINF 里的「歌手 - 歌名」
+            try {
+                playlist_loader::g_path_to_handles_simple(m_path.c_str(), handles, aborter);
+            } catch (const std::exception& e) {
+                console::printf("foo_netease: 解析播放列表失败（%s），改用直链直接建条目", e.what());
+            }
+
+            // 兜底：直接拿直链建 handle，完全不做格式探测。
+            // 走这条路不会再出现「不支持的格式」——fb2k 只在真正播放时才去认格式。
+            if (handles.get_count() == 0 && !m_items.empty()) {
+                auto mdb = metadb::get();
+                for (const auto& it : m_items) {
+                    metadb_handle_ptr h = mdb->handle_create(it.second.c_str(), 0);
+                    if (h.is_valid()) handles.add_item(h);
+                }
+                console::printf("foo_netease: 兜底建了 %u 个条目（标题暂时显示成文件名），首个直链：%s",
+                                static_cast<unsigned>(handles.get_count()),
+                                m_items[0].second.c_str());
+            }
+
             if (handles.get_count() == 0) {
                 popup_message::g_show("生成的播放列表是空的（直链可能已失效）", "网易云音乐");
                 return;
@@ -280,6 +314,7 @@ private:
     std::string m_error;
     pfc::string8 m_title;
     pfc::string8 m_artist;
+    std::vector<std::pair<std::string, std::string>> m_items;  // (显示名, 直链)，按歌曲顺序
     size_t m_total = 0;
     size_t m_ok = 0;
 };
@@ -400,6 +435,8 @@ private:
     HWND m_hwnd = nullptr;
     const preferences_page_callback::ptr m_callback;
     fb2k::CCoreDarkModeHooks m_dark;   // 必须跟着对话框对象一起活着
+    int m_unit_x = 0;                  // 4 个对话框单位 = 多少像素（横向）
+    int m_unit_y = 0;                  // 8 个对话框单位 = 多少像素（纵向）
 
     static INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_INITDIALOG) {
@@ -411,6 +448,12 @@ private:
         }
         auto* self = reinterpret_cast<netease_prefs*>(GetWindowLongPtr(hwnd, DWLP_USER));
         if (!self) return FALSE;
+        if (msg == WM_SIZE) {
+            // 参数选项面板会把这个子页拉成自己的大小，这里按实际宽度重新排版，
+            // 否则模板比面板宽的部分就被裁掉了
+            self->layout(static_cast<int>(LOWORD(lp)), static_cast<int>(HIWORD(lp)));
+            return TRUE;
+        }
         if (msg == WM_COMMAND) {
             self->on_command(static_cast<int>(LOWORD(wp)), static_cast<int>(HIWORD(wp)));
             return TRUE;
@@ -426,6 +469,13 @@ private:
     void on_init() {
         // 让这一页跟随 fb2k 的亮/暗主题（v2.0 以前的版本里这个是空操作）
         m_dark.AddDialogWithControls(m_hwnd);
+
+        // 量一下当前字体/DPI 下「1 个对话框单位」是多少像素，
+        // 后面排版全部用 DLU 写，换算交给 MapDialogRect，换 DPI 不会错位
+        RECT unit = {0, 0, 4, 8};
+        MapDialogRect(m_hwnd, &unit);
+        m_unit_x = unit.right > 0 ? unit.right : 4;
+        m_unit_y = unit.bottom > 0 ? unit.bottom : 8;
 
         // 中文文案在这里设置，.rc 里保持纯 ASCII，避免编码问题
         SetDlgItemText(m_hwnd, IDC_STATIC_COOKIE, L"MUSIC_U（浏览器 cookie 里的值）");
@@ -455,6 +505,57 @@ private:
         combo_set(IDC_COMBO_LEVEL, static_cast<int>(cfg_level.get()));
 
         CheckDlgButton(m_hwnd, IDC_CHECK_NEW, cfg_newlist.get() != 0 ? BST_CHECKED : BST_UNCHECKED);
+
+        // 模板尺寸和面板不一致时先按客户区排一次（之后由 WM_SIZE 接管）
+        RECT rc;
+        GetClientRect(m_hwnd, &rc);
+        layout(rc.right, rc.bottom);
+    }
+
+    // ---- 排版：全部用对话框单位（DLU）描述，运行时换算成像素 ----
+    int px_x(int dlu) const { return m_unit_x > 0 ? MulDiv(dlu, m_unit_x, 4) : dlu * 2; }
+    int px_y(int dlu) const { return m_unit_y > 0 ? MulDiv(dlu, m_unit_y, 8) : dlu * 2; }
+
+    void place(int id, int x, int y, int w, int h) {
+        HWND c = GetDlgItem(m_hwnd, id);
+        if (!c) return;
+        SetWindowPos(c, nullptr, px_x(x), px_y(y), px_x(w), px_y(h),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    void layout(int cx, int cy) {
+        (void)cy;
+        if (!m_hwnd || m_unit_x <= 0) return;
+
+        // 客户区宽度换回 DLU，所有控件按这个宽度重新摆
+        int w = MulDiv(cx, 4, m_unit_x);
+        if (w < 200) w = 200;   // 面板再窄也不再压，宁可留点横向空白
+
+        const int M = 10;                     // 左右边距
+        const int gap = 15;                   // 两列之间的间隔
+        int colW = (w - M * 2 - gap) / 2;
+        if (colW < 70) colW = 70;
+        const int rightX = M + colW + gap;
+        const int fullW = w - M * 2;
+
+        place(IDC_STATIC_COOKIE, M, 8, fullW, 9);
+        place(IDC_EDIT_COOKIE, M, 19, fullW, 13);
+        place(IDC_STATIC_HINT, M, 35, fullW, 18);
+
+        place(IDC_STATIC_PLAYLIST, M, 58, colW, 9);
+        place(IDC_EDIT_PLAYLIST, M, 69, colW, 13);
+
+        place(IDC_STATIC_SEED, M, 88, colW, 9);
+        place(IDC_COMBO_SEED, M, 99, colW, 100);
+        place(IDC_STATIC_SEEDID, rightX, 88, colW, 9);
+        place(IDC_EDIT_SEEDID, rightX, 99, colW, 13);
+
+        place(IDC_STATIC_COUNT, M, 118, 55, 9);
+        place(IDC_EDIT_COUNT, M, 129, 55, 13);
+        place(IDC_STATIC_LEVEL, 75, 118, 55, 9);
+        place(IDC_COMBO_LEVEL, 75, 129, 110, 100);
+
+        place(IDC_CHECK_NEW, M, 152, fullW, 10);
     }
 
     void on_command(int id, int code) {
