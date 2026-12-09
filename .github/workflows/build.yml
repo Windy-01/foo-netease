@@ -1,9 +1,9 @@
 name: Build
 
 # 触发方式：
-#   1. push 到 main/master          → 编译 + 上传 artifact
-#   2. push 形如 v1.0 的 tag        → 额外创建 Release 并附上 .fb2k-component
-#   3. 手动 Run workflow            → 可指定 SDK 版本
+#   1. push 到 main/master          → 编译 + 上传 artifact + 更新 latest 预发布
+#   2. push 形如 v1.0 的 tag        → 额外创建正式 Release 并附上 .fb2k-component
+#   3. 手动 Run workflow            → 可指定 SDK 版本，同样更新 latest 预发布
 #   4. Pull Request                 → 只编译，不发布
 
 on:
@@ -240,21 +240,42 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: 发布到 Release（tag 推送时）
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: 发布到 Release
+        # tag 推送 → 正式 Release；分支推送 / 手动触发 → 滚动更新的 latest 预发布
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
           PKG: dist/${{ steps.pack.outputs.package }}
           VER: ${{ steps.pack.outputs.version }}
         run: |
-          gh release view $env:TAG *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG --title "foo_netease $env:VER" `
-              --notes "自动构建产物。装法：把 .fb2k-component 拖进 foobar2000，或解压后把 dll 放进 profile\user-components-x64\foo_netease\。"
-            if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+          if ($env:REF_TYPE -eq 'tag') {
+            $tag   = $env:REF_NAME
+            $title = "foo_netease $env:VER"
+            $notes = "自动构建产物。装法：把 .fb2k-component 拖进 foobar2000，或解压后把 dll 放进 profile\user-components-x64\foo_netease\。"
+            $createArgs = @()
+          } else {
+            # 分支上的滚动构建：固定用 latest 这个 tag、每次覆盖同一个附件，
+            # 免得 Release 列表被 nightly 垃圾塞满；标成 prerelease，
+            # 这样 GitHub 的「Latest」仍然指向真正的版本 tag。
+            $tag   = 'latest'
+            $title = "最新构建（$env:REF_NAME @ $($env:SHA.Substring(0,7)))"
+            $notes = "由 ``$env:REF_NAME`` 分支最新提交自动构建，非正式版本。正式版请下载版本号对应的 Release。"
+            $createArgs = @('--prerelease', '--target', $env:SHA)
           }
-          gh release upload $env:TAG $env:PKG --clobber
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $title --notes $notes @createArgs
+            if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+          } elseif ($env:REF_TYPE -ne 'tag') {
+            # 滚动 Release：标题/说明跟着最新提交刷新
+            gh release edit $tag --title $title --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw '更新 Release 说明失败' }
+          }
+          gh release upload $tag $env:PKG --clobber
           if ($LASTEXITCODE -ne 0) { throw '上传 Release 附件失败' }
-          Write-Host "已发布 $env:TAG / $env:PKG"
+          Write-Host "已发布 $tag / $env:PKG"
