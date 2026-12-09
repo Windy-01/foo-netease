@@ -172,10 +172,30 @@ jobs:
       - name: 编译 Release x64
         shell: pwsh
         run: |
+          $log = Join-Path $env:RUNNER_TEMP 'msbuild.log'
           msbuild "$env:proj_copy\foo_netease.vcxproj" `
             /m /nologo /v:minimal `
-            /p:Configuration=Release /p:Platform=x64
-          if ($LASTEXITCODE -ne 0) { throw '编译失败' }
+            /p:Configuration=Release /p:Platform=x64 `
+            "/flp:LogFile=$log;Verbosity=normal"
+          if ($LASTEXITCODE -ne 0) {
+            # 把真正的编译/链接错误提成 annotation：网页上直接能看，
+            # 也能通过公开 API 读到（GitHub 的 job 日志接口需要 admin，annotation 不用）
+            if (Test-Path -LiteralPath $log) {
+              $errs = Select-String -LiteralPath $log -Pattern ':\s*(fatal error|error)\s+[A-Z]+[0-9]+' |
+                      Select-Object -First 10
+              if (-not $errs) { Write-Host '::error::msbuild.log 里没匹配到 error 行' }
+              foreach ($e in $errs) {
+                $line = $e.Line.Trim()
+                if ($line.Length -gt 800) { $line = $line.Substring(0, 800) }
+                Write-Host "::error::$line"
+              }
+              Write-Host '========== msbuild.log 尾部 60 行 =========='
+              Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host '::error::没有生成 msbuild.log'
+            }
+            throw '编译失败'
+          }
 
       - name: 打包 .fb2k-component
         id: pack

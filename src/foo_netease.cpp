@@ -25,6 +25,7 @@
 #include <SDK/service_impl.h>
 #include <SDK/abort_callback_impl.h>
 
+#include <cstdio>   // swprintf_s
 #include <cstring>
 #include <map>
 #include <string>
